@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""power-kit: setup, doctor, plan, install, uninstall, status, enable, disable and undo."""
+import argparse
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from powerkit import installer as k  # noqa: E402
+from powerkit import setup as intake  # noqa: E402
+
+
+def confirm(args, text):
+    print(text)
+    if args.yes:
+        return True
+    if not sys.stdin.isatty():
+        print("No terminal to ask in, so nothing changed. Rerun with --yes to apply.", file=sys.stderr)
+        return False
+    return input("Apply? [y/N] ").strip().lower() == "y"
+
+
+def protected(args):
+    """--protect as given; without it, the vault when memory is installed, as setup does."""
+    if args.protect is not None:
+        return args.protect
+    return [k.resolve_vault(args.vault)] if "memory" in args.components and "guard-rm" in args.components else []
+
+
+def installed(home):
+    try:
+        return k.load_ledger(home)
+    except k.KitError:
+        return None
+
+
+def main():
+    p = argparse.ArgumentParser(prog="power-kit")
+    p.add_argument("--claude-home", default=k.default_home())
+    p.add_argument("--yes", action="store_true", help="apply without asking")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    after = argparse.ArgumentParser(add_help=False)  # --yes also accepted after the subcommand
+    after.add_argument("--yes", action="store_true", default=argparse.SUPPRESS, help="apply without asking")
+    for name in ("plan", "install"):
+        s = sub.add_parser(name, parents=[after])
+        s.add_argument("components", nargs="*", default=sorted(k.COMPONENTS))
+        s.add_argument("--vault", help=f"memory vault folder (default {k.DEFAULT_VAULT})")
+        s.add_argument("--protect", nargs="*", default=None,
+                       help="folders the rm guard also protects (default: the vault, when memory is installed)")
+    sub.add_parser("setup", help="a few questions, the plan, install, then doctor", parents=[after])
+    sub.add_parser("doctor", help="probe each installed piece in place", parents=[after])
+    pr = sub.add_parser("prove", parents=[after],
+                        help="one headless Claude Code run in a temp folder, then check each piece")
+    pr.add_argument("--claude", default="claude", help="the claude command to run")
+    sub.add_parser("uninstall", parents=[after])
+    sub.add_parser("status", parents=[after])
+    u = sub.add_parser("undo", help="list snapshots or restore one", parents=[after])
+    u.add_argument("action", choices=["list", "restore"])
+    u.add_argument("id", nargs="?", help="snapshot id; default is the latest")
+    for name in ("enable", "disable"):
+        sub.add_parser(name, parents=[after]).add_argument("component", choices=sorted(k.COMPONENTS))
+    args = p.parse_args()
+    home = os.path.abspath(args.claude_home)
+    try:
+        if args.cmd == "plan":
+            print(k.render(k.plan(home, args.components, args.vault, protected(args))))
+        elif args.cmd == "install":
+            if confirm(args, k.render(k.plan(home, args.components, args.vault, protected(args)))):
+                k.install(home, args.components, args.vault, protected(args))
+                print("Now on: " + ", ".join(args.components) + ".")
+            else:
+                return 1
+        elif args.cmd == "setup":
+            return intake.setup(home, input, print, args.yes)
+        elif args.cmd == "doctor":
+            results = intake.doctor(home)
+            print("\n".join(intake.report_lines(results)))
+            return 0 if all(ok for _, ok, _ in results) else 1
+        elif args.cmd == "prove":
+            from powerkit import prove
+            if not confirm(args, "This runs one short Claude Code session on your account, in a temporary "
+                                 "folder it deletes afterwards. Nothing outside that folder changes."):
+                return 1
+            results = prove.prove(home, args.claude)
+            print("\n".join(intake.report_lines(results)))
+            return 0 if all(ok for _, ok, _ in results) else 1
+        elif args.cmd == "uninstall":
+            if not confirm(args, "This removes power-kit and puts every file it touched back byte for byte. "
+                                 "Your vault notes and undo snapshots stay."):
+                return 1
+            report = k.uninstall(home)
+            print("\n".join(report) if report else "Uninstalled. Every file the kit touched is back byte for byte.")
+        elif args.cmd == "undo":
+            sys.path.insert(0, os.path.join(k.REPO, "hooks"))
+            import undo
+            if args.action == "list":
+                for m in undo.listing():
+                    when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(m["time"]))
+                    what = f"{len(m['entries'])} paths" + "".join(f", project {t['root']}" for t in m.get("trees", []))
+                    print(f"{m['id']}  {when}  {m['reason']:<11}  {what}  {m['command'][:60]}")
+                return 0
+            try:
+                pre, report = undo.restore(args.id)
+            except LookupError as e:
+                raise k.KitError(str(e))
+            print("\n".join(report + ["Restored." + (f" Changed your mind? power-kit undo restore {pre}" if pre else "")]))
+        elif args.cmd == "status":
+            ledger = installed(home)
+            print("power-kit is not installed." if ledger is None
+                  else "power-kit is on: " + ", ".join(ledger["components"]) + ".")
+        else:
+            ledger = installed(home)
+            if ledger is None:
+                raise k.KitError("power-kit is not installed here")
+            comps = ledger["components"]
+            if args.cmd == "disable" and not confirm(args, f"Turn off {args.component}? Its hooks come out; the rest stays."):
+                return 1
+            want = (set(comps) | {args.component}) if args.cmd == "enable" else (set(comps) - {args.component})
+            report = k.reinstall(home, sorted(want), ledger.get("vault"), ledger.get("protect"))
+            print("\n".join(report))
+            print("Now on: " + (", ".join(sorted(want)) or "nothing") + ".")
+    except k.KitError as e:
+        print(f"power-kit error: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

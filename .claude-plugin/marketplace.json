@@ -1,0 +1,14 @@
+{
+  "name": "power-kit",
+  "owner": {
+    "name": "Chorusse"
+  },
+  "description": "Memory, guardrails and undo for Claude Code, installed from a plan you approve and removed byte for byte.",
+  "plugins": [
+    {
+      "name": "power-kit",
+      "source": "./",
+      "description": "Memory, guardrails and undo for Claude Code, installed from a plan you approve and removed byte for byte."
+    }
+  ]
+}

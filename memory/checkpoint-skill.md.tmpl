@@ -1,0 +1,24 @@
+---
+name: memory-checkpoint
+description: Write this session's decisions, state and next steps into the vault, replacing stale notes. Use at the end of work or when the user asks to remember.
+---
+
+# Memory checkpoint
+
+1. List what this session settled: decisions and why, where the work stands, the next concrete steps, open questions. Leave out dead ends and tool output.
+2. For each item, look for a note in `{{VAULT}}` that already covers it (use the memory-recall skill). Update that note in place: the new text replaces the old, never a correction appended under it. Start a new note only for a new subject.
+3. Each note is one markdown file:
+
+   ```
+   ---
+   name: short-kebab-name
+   description: one line saying what is in it
+   grade: measured
+   ---
+
+   The note itself.
+   ```
+
+   Measured means you saw it in this session. Reported means the user or a document said it. Anything else is inferred. A note that is not settled gets `status: draft`, and recall skips it.
+4. Keep `{{VAULT}}/MEMORY.md` as the index, one line per note: `- [Title](file.md): what it holds`. No note content goes in the index.
+5. Tell the user which notes you wrote or changed.

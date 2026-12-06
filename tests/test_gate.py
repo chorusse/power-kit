@@ -1,0 +1,98 @@
+import json
+import os
+import shutil
+import tempfile
+import unittest
+
+from tests.hooks_home import run_gate
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+class Gate(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.hooks = os.path.join(self.tmp.name, "claude", "power-kit", "hooks")
+        shutil.copytree(os.path.join(ROOT, "hooks"), self.hooks)
+        self.bash_gate = os.path.join(self.hooks, "bash_gate.py")
+        self.work = os.path.join(self.tmp.name, "work")
+        os.makedirs(self.work)
+        self.store = os.path.join(self.tmp.name, "store")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def gate(self, command, *pieces, home=None):
+        env = dict(os.environ, POWER_KIT_UNDO_DIR=self.store, HOME=home or os.environ["HOME"],
+                   POWER_KIT_PROTECT=os.path.join(self.work, "keep"))
+        return run_gate(command, *pieces, cwd=self.work, env=env, gate=self.bash_gate)
+
+    def snapshots(self):
+        return os.listdir(self.store) if os.path.isdir(self.store) else []
+
+    def test_block_means_no_snapshot(self):
+        os.makedirs(os.path.join(self.work, "keep"))
+        p = self.gate("rm -rf keep", "undo", "guard-rm")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("is protected", p.stderr)
+        self.assertEqual(self.snapshots(), [])
+
+    def test_allowed_command_is_snapshotted(self):
+        open(os.path.join(self.work, "f.txt"), "w").close()
+        p = self.gate("rm f.txt", "guard-rm", "guard-push", "undo")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(self.snapshots()), 1)
+
+    def test_crashing_piece_is_skipped_not_blocking(self):
+        with open(os.path.join(self.hooks, "guard_rm.py"), "w") as f:
+            f.write("def block(command, cwd):\n    raise RuntimeError('boom')\n")
+        open(os.path.join(self.work, "f.txt"), "w").close()
+        p = self.gate("rm f.txt", "guard-rm", "undo")
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("power-kit guard-rm: skipped after an error (boom)", p.stderr)
+        self.assertEqual(len(self.snapshots()), 1)
+
+    def test_only_named_pieces_run(self):
+        os.makedirs(os.path.join(self.work, "keep"))
+        self.assertEqual(self.gate("rm -rf keep", "undo").returncode, 0)
+        self.assertEqual(self.gate("rm -rf keep", "nonsense").returncode, 0)
+
+    def test_kit_lock_blocks_turning_the_kit_off(self):
+        kit = os.path.dirname(self.hooks)  # the gate's parent stands in for <claude home>/power-kit
+        home = os.path.dirname(kit)
+        for c in ["power-kit disable guard-rm", "power-kit --yes uninstall",
+                  f"python3 {kit}/../power-kit/bin/power-kit disable undo",
+                  f"rm -rf {kit}", f"rm {kit}/hooks/guard_rm.py", f"echo '{{}}' > {home}/settings.json",
+                  f"mv {home}/settings.json /tmp/s", f"sed -i 's/x/y/' {home}/settings.json",
+                  f"cd {home} && rm settings.json", f"cp /tmp/x {kit}/guard.json",
+                  f"bash -c 'power-kit disable guard-push'",
+                  f"python3 -c \"import shutil; shutil.rmtree('{kit}')\"",
+                  f"find {kit} -delete", f"perl -i -pe 's/x/y/' {home}/settings.json",
+                  f"X={kit}; rm -rf $X", "pk=power-kit; $pk disable", f"rm -rf {home}",
+                  f"mv {home} /tmp/x", f"rm -rf {home}/pow*"]:
+            with self.subTest(command=c):
+                p = self.gate(c, "undo")
+                self.assertEqual(p.returncode, 2, p.stderr)
+                self.assertIn("only the user", p.stderr)
+        for where in (kit, os.path.join(kit, "hooks")):
+            with self.subTest(cwd=where):
+                p = run_gate("rm -rf *", "undo", cwd=where, env=dict(os.environ, POWER_KIT_UNDO_DIR=self.store),
+                             gate=self.bash_gate)
+                self.assertEqual(p.returncode, 2, p.stderr)
+        for c in ["power-kit status", "power-kit doctor", "power-kit undo list", f"cat {home}/settings.json",
+                  "ls ~/.claude", "python3 -c 'print(1)'", f"find {home}/skills -name x",
+                  "echo $PATH && power-kit status", f"rm -rf {home}/skills/old-skill",
+                  "cd ~/power-kit && python3 tools/mutate.py --verbose", "sed -i 's/a$/b/' power-kit/README.md",
+                  "rm -f /tmp/x_$$ power-kit/y", "python3 -u script.py --keep",
+                  f"python3 tools/report.py --verbose --keep {home}/skills/notes.md"]:
+            with self.subTest(command=c):
+                self.assertEqual(self.gate(c, "undo").returncode, 0)
+
+    def test_ignores_other_tools_and_bad_input(self):
+        for payload in ["", "not json", json.dumps({"tool_name": "Read"})]:
+            p = run_gate(None, "guard-rm", raw=payload, gate=self.bash_gate)
+            self.assertEqual(p.returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

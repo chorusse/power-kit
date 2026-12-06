@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Gate run by `ship` on a snapshot of HEAD. Fails until the repo has real tests.
+set -euo pipefail
+if [ -f package.json ] && grep -q '"test"' package.json; then
+  npm test --silent
+elif ls tests/test_*.py >/dev/null 2>&1; then
+  python3 -W error::ResourceWarning -m unittest discover -s tests -t .
+  python3 tools/mutate.py
+else
+  echo "ship-check: no tests yet; nothing ships until there are" >&2
+  exit 1
+fi

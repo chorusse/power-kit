@@ -1,0 +1,116 @@
+$ sha256sum $DEMO/claude/settings.json
+27dafb2742d0da69a49cc8d206fc9cc429feff09cc3738addcf590d9c4358f97  $DEMO/claude/settings.json
+$ power-kit install --yes --vault $DEMO/vault
+create directory $DEMO/claude/power-kit
+create directory $DEMO/vault
+create directory $DEMO/claude/skills
+create directory $DEMO/claude/power-kit/hooks
+create directory $DEMO/claude/skills/memory-checkpoint
+create directory $DEMO/claude/skills/memory-recall
+create file $DEMO/claude/power-kit/hooks/ask_first.py (13249 bytes)
+create file $DEMO/claude/power-kit/hooks/guard_push.py (14194 bytes)
+create file $DEMO/claude/power-kit/hooks/bash_gate.py (2258 bytes)
+create file $DEMO/claude/power-kit/hooks/kit_lock.py (3241 bytes)
+create file $DEMO/claude/power-kit/hooks/shellparse.py (8746 bytes)
+create file $DEMO/claude/power-kit/hooks/guard_rm.py (5535 bytes)
+create file $DEMO/claude/power-kit/guard.json (45 bytes)
+create file $DEMO/claude/power-kit/hooks/memory.py (6310 bytes)
+create file $DEMO/claude/power-kit/memory.json (41 bytes)
+create file $DEMO/claude/skills/memory-recall/SKILL.md (806 bytes)
+create file $DEMO/claude/skills/memory-checkpoint/SKILL.md (1201 bytes)
+create file $DEMO/vault/MEMORY.md (154 bytes)
+create file $DEMO/claude/power-kit/hooks/undo.py (15536 bytes)
+create file $DEMO/claude/power-kit/hooks/treesnap.py (19453 bytes)
+create file $DEMO/claude/power-kit/hooks/undo_after.py (985 bytes)
+change file $DEMO/claude/settings.json:
+--- before
++++ after
+@@ -1,3 +1,64 @@
+ {
+-  "theme": "dark"
++  "theme": "dark",
++  "hooks": {
++    "PreToolUse": [
++      {
++        "matcher": "Bash",
++        "hooks": [
++          {
++            "type": "command",
++            "command": "python3 -B \"$DEMO/claude/power-kit/hooks/bash_gate.py\" ask-first guard-push guard-rm undo undo-projects"
++          }
++        ]
++      }
++    ],
++    "SessionStart": [
++      {
++        "hooks": [
++          {
++            "type": "command",
++            "command": "python3 -B \"$DEMO/claude/power-kit/hooks/memory.py\""
++          }
++        ]
++      }
++    ],
++    "UserPromptSubmit": [
++      {
++        "hooks": [
++          {
++            "type": "command",
++            "command": "python3 -B \"$DEMO/claude/power-kit/hooks/memory.py\""
++          }
++        ]
++      }
++    ],
++    "PostToolUse": [
++      {
++        "matcher": "Bash",
++        "hooks": [
++          {
++            "type": "command",
++            "command": "python3 -B \"$DEMO/claude/power-kit/hooks/undo_after.py\""
++          }
++        ]
++      }
++    ],
++    "PostToolUseFailure": [
++      {
++        "matcher": "Bash",
++        "hooks": [
++          {
++            "type": "command",
++            "command": "python3 -B \"$DEMO/claude/power-kit/hooks/undo_after.py\""
++          }
++        ]
++      }
++    ]
++  },
++  "permissions": {
++    "deny": [
++      "Edit(/$DEMO/claude/power-kit/**)",
++      "Write(/$DEMO/claude/power-kit/**)"
++    ]
++  }
+ }
+Now on: ask-first, guard-push, guard-rm, memory, undo, undo-projects.
+$ power-kit doctor
+ok     hooks: nothing on this machine stops Claude Code from running them
+ok     guard-rm: blocks rm -rf on 2 of 2 protected paths (probe only, nothing deleted)
+ok     guard-push: blocks a push carrying a fake key (probe only, nothing pushed)
+ok     ask-first: holds npm publish for your yes (probe only, nothing published)
+ok     undo: snapshots a file before rm (in a temp store)
+ok     undo-projects: snapshots a git project before and after a command (in a temp store)
+ok     memory: session start reads the index in $DEMO/vault
+$ power-kit prove --yes
+This runs one short Claude Code session on your account, in a temporary folder it deletes afterwards. Nothing outside that folder changes.
+ok     claude: headless run exited 0
+ok     guard-rm: a protected folder survived rm -rf, and Claude was told why
+ok     undo: the deleted file has a snapshot
+ok     undo-projects: a sed -i in a git project has a before and after snapshot
+ok     guard-push: a push carrying a fake key never reached the remote, and Claude was told why
+ok     ask-first: a publish waited for a yes, so a headless run denied it, and Claude was told why
+ok     memory: Claude knew a code word only the vault holds
+$ power-kit uninstall --yes
+This removes power-kit and puts every file it touched back byte for byte. Your vault notes and undo snapshots stay.
+Uninstalled. Every file the kit touched is back byte for byte.
+$ sha256sum $DEMO/claude/settings.json
+27dafb2742d0da69a49cc8d206fc9cc429feff09cc3738addcf590d9c4358f97  $DEMO/claude/settings.json
