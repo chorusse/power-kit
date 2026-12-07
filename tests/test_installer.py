@@ -200,6 +200,21 @@ class RoundTrip(unittest.TestCase):
             k.reinstall(self.home, ["guard-rm", "memory"], os.path.join(self.top, "v"), [])
         self.assertEqual(snapshot(self.top), before)
 
+    def test_enable_again_refreshes_the_guards(self):
+        self.populate()
+        vault, keep = os.path.join(self.top, "v"), os.path.join(self.top, "keep")
+        ledger = k.install(self.home, ["guard-rm", "memory"], vault, [keep])
+        want = snapshot(self.home)
+        hook = os.path.join(self.home, k.STATE, "hooks", "shellparse.py")
+        old = b"# an older version\n"
+        with open(hook, "wb") as f:
+            f.write(old)
+        next(e for e in ledger["entries"] if e["path"] == hook)["written"] = k.sha(old)
+        k.save_ledger(self.home, ledger)
+        out = cli(self.home, "enable", "guard-rm")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(snapshot(self.home), want)
+
     def test_user_edit_after_install_is_kept(self):
         self.populate()
         k.install(self.home, ["guard-rm"])

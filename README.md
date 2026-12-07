@@ -14,6 +14,27 @@ In Claude Code:
 /power-kit:setup
 ```
 
+## Update
+
+On v0.1.1 or earlier, update now: the guards there miss a command inside double quotes, such as `echo "$(rm -rf ~)"`.
+
+1. In a terminal:
+
+   ```
+   claude plugin marketplace update power-kit
+   claude plugin update power-kit@power-kit
+   ```
+
+2. Restart Claude Code, then type this in it, `!` included:
+
+   ```
+   ! power-kit enable guard-rm
+   ```
+
+   The plugin update alone leaves the old guards running; this replaces them and keeps your pieces, vault and protected folders. If you don't use the rm guard, name a piece you do use: `power-kit status` lists them.
+
+3. Restart Claude Code once more, then run `/power-kit:doctor`.
+
 ## Demo
 
 One recorded run, start to finish, in a throwaway Claude folder: install, `doctor`, a live `prove` session, uninstall, and the settings file's sha256 before and after. `demo/prove.cast` plays in any asciinema player (`asciinema play demo/prove.cast`); `demo/prove.txt` is the same run as text. The live part:
@@ -39,6 +60,7 @@ Recorded 2026-12-03 with Claude Code 2.1.335 by `demo/record.py`, which saves a 
 |---|---|
 | `power-kit plan` shows every file and settings diff and changes nothing | `tests/test_installer.py` `test_plan_changes_nothing` |
 | Uninstall puts every byte back, on an empty machine and on one with settings | `test_byte_exact_on_empty_machine`, `test_byte_exact_with_existing_settings` |
+| Enabling a piece you already have replaces the installed guards with the current ones and keeps your pieces, vault and protected folders | `test_enable_again_refreshes_the_guards` |
 | Edits you make after install survive uninstall | `test_user_edit_after_install_is_kept` |
 | The rm guard blocks recursive deletes of home, root and system dirs, including inside `sh -c`, `bash -lc`, `eval`, `$(...)` and backticks (in double quotes too), `if`/`for`/`while` and chained commands, after a `cd` (also inside a subshell), through a glob (`cd ~ && rm -rf *`), through `find -delete`, `find -exec rm` and `xargs rm`, and behind prefixes such as `sudo -u root` or `nice -n 10`; undo's own store and your Claude folder are protected too | `tests/test_guard_rm.py` `test_blocks_destructive`, `test_substitution_in_double_quotes_blocked` |
 | Ordinary deletes still run | `test_allows_ordinary` |
