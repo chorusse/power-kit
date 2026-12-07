@@ -17,7 +17,7 @@ import os
 import re
 
 from guard_push import find_push, protected, UNREADABLE
-from shellparse import expand_home, follow_cd, name_of, normalise, parses, segments, strip_prose
+from shellparse import expand_home, follow_cd, name_of, normalise, read_command
 
 PUBLISH = {
     "npm": {"publish", "unpublish", "deprecate"}, "pnpm": {"publish"}, "yarn": {"publish"},
@@ -222,20 +222,20 @@ def make_target(cwd, target, depth):
     return None
 
 
+def names_watched(gone):
+    return bool(set(re.findall(r"[\w.:-]+", gone.lower())) & (watched_names() | RISKY_WORDS | SQL_WORDS | {"git"}))
+
+
 def judge(command, cwd, depth=0):
     """Why this command line waits for the user, or None."""
     if not command:
         return None
-    try:
-        segs = segments(command)
-    except ValueError:  # bash and shlex disagree, often over a ' in a comment or heredoc
-        prose, gone = strip_prose(command)
-        removed = set(re.findall(r"[\w.:-]+", normalise(gone).lower()))
-        if prose != command and parses(prose) and not removed & (watched_names() | RISKY_WORDS | SQL_WORDS | {"git"}):
-            return judge(prose, cwd, depth)
+    got = read_command(command, names_watched)
+    if got is None:
         names = set(re.findall(r"[\w.:-]+", normalise(command)))
         hit = sorted(names & watched_names()) or (["git push"] if {"git", "push"} <= names else [])
         return f"a command naming {hit[0]} that could not be read (could not be checked)" if hit else None
+    segs, command = got
     home = os.path.expanduser("~")
     if any(name_of(seg[0]) in SQL_CLIENTS for seg in segs):
         # the whole line, and files fed in by < or cat: SQL can arrive in a heredoc or a pipe

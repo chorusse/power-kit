@@ -115,5 +115,43 @@ class Release(unittest.TestCase):
         self.assertTrue(release.read_lines(root / "tools" / "offlimits.txt"))
 
 
+class ShipCheckSweep(unittest.TestCase):
+    """The ship gate runs the release sweep, so a private word is caught at push, not at the dry run."""
+
+    def tree(self, files):
+        root = pathlib.Path(self.tmp.name, "snap")
+        src = pathlib.Path(__file__).resolve().parent.parent
+        files = {".ship-check": (src / ".ship-check").read_text(), "tools/release.py": (src / "tools/release.py").read_text(),
+                 "tools/mutate.py": "", "tests/__init__.py": "", "tests/test_ok.py": "", **files}
+        for rel, text in files.items():
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text)
+        return root
+
+    def run_check(self, root):
+        return subprocess.run(["bash", ".ship-check"], cwd=root, capture_output=True, text=True)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.private = {".release-exclude": "tools/offlimits.txt\n", "tools/offlimits.txt": "\\bsecretcorp\\b\n"}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_ship_check_refuses_an_off_limits_word(self):
+        r = self.run_check(self.tree({**self.private, "hooks/a.py": "# from secretcorp\n"}))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("hooks/a.py:1: \\bsecretcorp\\b", r.stderr)
+
+    def test_ship_check_passes_a_clean_tree(self):
+        r = self.run_check(self.tree({**self.private, "hooks/a.py": "x = 1\n"}))
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_ship_check_skips_the_sweep_in_the_public_tree(self):
+        r = self.run_check(self.tree({"hooks/a.py": "x = 1\n"}))
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

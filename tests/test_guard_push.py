@@ -420,8 +420,20 @@ class PushGuard(unittest.TestCase):
                   "echo hi\ngit commit -F - <<'EOF'\nit's\ngit push --force origin main\nEOF",
                   "cd $(mktemp -d) && git commit -F - <<'EOF'\nit's\ngit push --force origin main\nEOF",
                   "cd /tmp && exec git commit -F - <<'EOF'\nit's\ngit push --force origin main\nEOF"]:
+            # each again without the ', so the line also reads whole: the message is dropped before tokenising
+            # (not the cd /tmp one: read whole, its push is judged from /tmp, where no repo is pushed)
+            for c in (c,) if c.startswith("cd /tmp") else (c, c.replace("it's", "its")):
+                with self.subTest(command=c):
+                    self.assertEqual(self.run_guard(c)[0], 2)
+
+    def test_message_without_an_apostrophe_is_data(self):
+        """A message line that starts with a git command is data whether or not shlex can read the whole line."""
+        self.commit("config.py", f"KEY = '{FAKE_AWS}'\n")
+        self.write("README.md", "hello\n")
+        for c in ["git commit -F - <<'EOF'\ngit push --force origin main\nEOF",
+                  "git add README.md && git commit -q -F - <<'EOF'\ngit push origin main\nEOF"]:
             with self.subTest(command=c):
-                self.assertEqual(self.run_guard(c)[0], 2)
+                self.assertEqual(self.run_guard(c)[0], 0, self.run_guard(c)[1])
 
     def test_message_rule_off_when_path_has_a_relative_entry(self):
         """With . or an empty entry on PATH, `cd evil && git commit` could run ./git, which reads stdin."""

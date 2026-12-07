@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Gate run by `ship` on a snapshot of HEAD. Fails until the repo has real tests.
 set -euo pipefail
+# The private repo carries a deny list; the public tree does not, so there is nothing to sweep.
+if [ -f .release-exclude ]; then
+  python3 tools/release.py --sweep
+fi
 if [ -f package.json ] && grep -q '"test"' package.json; then
   npm test --silent
 elif ls tests/test_*.py >/dev/null 2>&1; then

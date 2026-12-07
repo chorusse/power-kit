@@ -10,6 +10,8 @@ HELD = [
     "bash <<'EOF'\nnpm publish  # it's fine\nEOF",  # a heredoc a shell runs is never data
     "git commit -F - <<'EOF' | sh\nnpm publish\nit's\nEOF",
     "git commit -F - <<'EOF'\nit's\nEOF\nnpm publish",
+    "git commit -F - <<'EOF' | sh\nnpm publish\nEOF", "git commit -F - <<'EOF'\nok\nEOF\nnpm publish",
+    "bash <<'EOF'\nnpm publish\nEOF",
 
     "npm publish", "pnpm publish --access public", "cargo publish", "twine upload dist/*",
     "python3 -m twine upload dist/*", "docker push me/app:1", "docker buildx build --push .",
@@ -34,6 +36,7 @@ HELD = [
 ]
 ALLOWED = [
     "git commit -q -F - <<'EOF'\nDon't npm publish or psql DROP TABLE before review\nEOF",  # a commit message is data
+    "git commit -q -F - <<'EOF'\nnpm publish\npsql -c 'DROP TABLE users'\nEOF",  # with or without a '
 
     "npm install", "npm test", "npm publish --dry-run", "kubectl get pods",
     "kubectl apply --dry-run=client -f k8s/", "terraform plan", "helm list", "docker build .",

@@ -1,6 +1,6 @@
 {
   "name": "power-kit",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Memory, guardrails and undo for Claude Code. The slash commands run the kit's installer: you approve its plan first, and uninstall puts every file back byte for byte. The plugin adds no hooks of its own.",
   "author": {
     "name": "Chorusse",

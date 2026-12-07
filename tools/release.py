@@ -4,9 +4,12 @@ Copies HEAD (committed files only) into OUT, drops every path listed in
 .release-exclude, then fails if a kept file matches a pattern in the
 off-limits file or names an excluded path. On a clean tree it runs the
 tree's own .ship-check there, and with --author makes one fresh commit, so
-none of the private history goes out. Publishes nothing.
+none of the private history goes out. Publishes nothing. With --sweep it
+checks this checkout's files the same way and builds nothing: .ship-check runs
+that, so a private word is caught at push, not at the dry run.
 
 Run: python3 tools/release.py OUT [--author "Name <email>"] [--coauthor "Name <email>"]
+     python3 tools/release.py --sweep
 """
 import argparse
 import os
@@ -75,12 +78,8 @@ def sweep(out, patterns, excluded):
     return hits
 
 
-def build(repo, out, author=None, check=True, coauthor=None):
-    repo, out = pathlib.Path(repo), pathlib.Path(out)
-    if out.exists() and any(out.iterdir()):
-        return 2, [f"{out} is not empty"]
-    out.mkdir(parents=True, exist_ok=True)
-    export(repo, out)
+def check_tree(out):
+    """Drop the internal files from OUT, then sweep what is left for anything private."""
     excluded = read_lines(out / EXCLUDE_FILE)
     if bad := [e for e in excluded if outside(e)]:
         return 1, [f"{e}: exclude entries must stay inside the tree" for e in bad]
@@ -93,8 +92,26 @@ def build(repo, out, author=None, check=True, coauthor=None):
     drop(out, excluded + [EXCLUDE_FILE])
     # The exclude list and deny list are named in this tool and its test; their names are not private.
     hits = sweep(out, patterns, [e for e in excluded if not e.endswith("offlimits.txt")])
-    if hits:
-        return 1, hits
+    return (1, hits) if hits else (0, [])
+
+
+def sweep_files(root):
+    """check_tree over a scratch copy of ROOT's files; the ship gate's snapshot has no .git to export from, and bytecode is never committed."""
+    with tempfile.TemporaryDirectory() as tmp:
+        out = pathlib.Path(tmp, "tree")
+        shutil.copytree(root, out, symlinks=True, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+        return check_tree(out)
+
+
+def build(repo, out, author=None, check=True, coauthor=None):
+    repo, out = pathlib.Path(repo), pathlib.Path(out)
+    if out.exists() and any(out.iterdir()):
+        return 2, [f"{out} is not empty"]
+    out.mkdir(parents=True, exist_ok=True)
+    export(repo, out)
+    code, problems = check_tree(out)
+    if code:
+        return code, problems
     if check and (out / ".ship-check").exists():
         if subprocess.run(["bash", ".ship-check"], cwd=out).returncode:
             return 1, [".ship-check failed in the exported tree"]
@@ -110,15 +127,18 @@ def build(repo, out, author=None, check=True, coauthor=None):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("out")
+    ap.add_argument("out", nargs="?")
+    ap.add_argument("--sweep", action="store_true", help="check this checkout's files as a release would; build nothing")
     ap.add_argument("--author", help='"Name <email>" for the one public commit')
     ap.add_argument("--coauthor", help='"Name <email>" for a Co-Authored-By line on that commit')
     ap.add_argument("--no-check", action="store_true", help="skip the exported tree's .ship-check")
     a = ap.parse_args()
-    code, problems = build(REPO, a.out, a.author, not a.no_check, a.coauthor)
+    if a.sweep == bool(a.out):
+        ap.error("give OUT or --sweep, not both")
+    code, problems = sweep_files(REPO) if a.sweep else build(REPO, a.out, a.author, not a.no_check, a.coauthor)
     for line in problems:
         print(line, file=sys.stderr)
-    print("release tree clean:" if code == 0 else "release tree refused:", a.out, file=sys.stderr)
+    print("release tree clean:" if code == 0 else "release tree refused:", a.out or REPO, file=sys.stderr)
     return code
 
 

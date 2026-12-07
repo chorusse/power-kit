@@ -196,12 +196,21 @@ def strip_prose(command):
     return "\n".join(out), "\n".join(gone)
 
 
-def parses(command):
-    try:
-        segments(command)
-        return True
-    except ValueError:
-        return False
+def read_command(command, watched):
+    """(segments, the text they came from), or None when the line cannot be read.
+    What strip_prose drops comes out before tokenising, so a commit message is
+    data whether or not shlex could read the whole line; if the dropped prose
+    trips watched (a test on normalised text) the whole line is read instead,
+    and None leaves the guard to judge it whole: a misreading costs a block,
+    never a bypass."""
+    prose, gone = strip_prose(command)
+    texts = [prose, command] if prose != command and not watched(normalise(gone)) else [command]
+    for text in texts:
+        try:
+            return segments(text), text
+        except ValueError:  # bash and shlex disagree, often over a ' in a comment or heredoc
+            pass
+    return None
 
 
 def segments(command):

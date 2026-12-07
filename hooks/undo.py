@@ -220,17 +220,13 @@ def settle(sid, m):
     trees, dropped = [], []
     for t in m.get("trees", []):
         try:
-            changed = bool(t.get("after")) or treesnap.finish(t, MAX_FILE, "after " + m["command"])
+            changed = bool(t.get("after")) or treesnap.finish(sid, t, MAX_FILE, "after " + m["command"])
         except treesnap.Skip:
             changed = True  # kept unfinished: a restore takes the after-snapshot then
         (trees if changed else dropped).append(t)
     treesnap.drop_refs(sid, dropped)
     if trees:
         m["trees"] = trees
-        failed = treesnap.keep_refs(sid, trees)
-        for t in trees:
-            if t["root"] in failed:
-                t.pop("after", None)  # its after commit is not held: a restore takes the after-snapshot then
     else:
         m.pop("trees", None)
     if not m["entries"] and not m["skipped"] and not trees:

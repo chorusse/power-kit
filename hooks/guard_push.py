@@ -21,7 +21,7 @@ import os
 import re
 import subprocess
 
-from shellparse import SECRET_FILES, SECRETS, expand_home, follow_cd, name_of, normalise, parses, segments, strip_prose
+from shellparse import SECRET_FILES, SECRETS, expand_home, follow_cd, name_of, normalise, read_command
 
 ALLOW = "powerkit:allow-secret"
 
@@ -306,14 +306,15 @@ def find_push(args, cwd, home):
     return (push, where) if push else (None, None)
 
 
+def names_git(gone):
+    return bool(re.search(r"\b(git|add|commit|push)\b", gone))
+
+
 def check(command, cwd):
-    try:
-        segs = segments(command)
-    except ValueError:  # bash and shlex disagree, often over a ' in a comment or heredoc
-        prose, gone = strip_prose(command)
-        if prose != command and parses(prose) and not re.search(r"\b(git|add|commit|push)\b", normalise(gone)):
-            return check(prose, cwd)
+    got = read_command(command, names_git)
+    if got is None:
         return UNPARSED if re.search(r"\bgit\b[\s\S]*\b(add|commit|push)\b", normalise(command)) else None
+    segs, command = got
     home = os.path.expanduser("~")
     for seg in segs:
         if name_of(seg[0]) == "cd" and len(seg) > 1:

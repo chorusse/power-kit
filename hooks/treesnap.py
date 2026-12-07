@@ -366,24 +366,29 @@ def snapshot_repos(roots, message, max_file):
     return done, notes
 
 
-def finish(tree, max_file, message):
-    """Take the after-snapshot for one manifest tree entry. Returns True when the command changed it."""
+def finish(sid, tree, max_file, message):
+    """Take and hold the after-snapshot for one manifest tree entry in one visit to its store.
+    Returns True when the command changed it. An after commit that cannot be held is left
+    out of the entry, so it is never offered; a restore takes the after-snapshot then."""
     with Shadow(tree["root"]) as sh:
         after, _ = sh.take(message, max_file)
+        if after == tree["before"]:
+            return False
+        try:
+            sh.git("update-ref", "--stdin", stdin=f"update refs/power-kit/snaps/{sid}/after {after}\n".encode())
+        except Skip:
+            return True  # not held, so not recorded
         tree["after"] = after
-        return after != tree["before"]
+        return True
 
 
 def keep_refs(sid, trees):
-    """Hold a snapshot's commits; each repo has its own store, so a name per side
-    is enough. Returns {root: why} for the repos whose commits are not held."""
+    """Hold a snapshot's before commits (finish() holds each after commit); each repo has its
+    own store, so one name per side is enough. Returns {root: why} for the repos not held."""
     by_root = {t["root"]: t for t in trees}
 
     def hold(sh):
-        t = by_root[sh.root]
-        sh.git("update-ref", "--stdin", stdin="".join(
-            f"update refs/power-kit/snaps/{sid}/{side} {t[side]}\n" for side in ("before", "after")
-            if t.get(side)).encode())
+        sh.git("update-ref", "--stdin", stdin=f"update refs/power-kit/snaps/{sid}/before {by_root[sh.root]['before']}\n".encode())
     return each(by_root, hold)
 
 
