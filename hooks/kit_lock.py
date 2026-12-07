@@ -10,7 +10,7 @@ calls; Edit and Write on the kit's folder are denied in the installed settings.
 import os
 import re
 
-from shellparse import CLAUDE_HOME as HOME, KIT, expand_home, follow_cd, glob_root, name_of, operands, segments
+from shellparse import CLAUDE_HOME as HOME, KIT, expand_home, follow_cd, glob_root, name_of, operands, read_past_message
 
 SETTINGS = {os.path.join(HOME, "settings.json"), os.path.join(HOME, "settings.local.json")}
 TURN_OFF = {"disable", "uninstall"}
@@ -35,11 +35,12 @@ def mentions(command):
 
 
 def block(command, cwd):
-    try:
-        segs = segments(command)
-    except ValueError:
+    got = read_past_message(command)
+    if got is None:
         return MESSAGE if mentions(command) else None
-    for m in re.finditer(r">>?\s*([^\s;&|<>]+)", command):
+    # mentions() below still reads the whole command: a later step can read a path back out of the message
+    segs, text = got
+    for m in re.finditer(r">>?\s*([^\s;&|<>]+)", text):
         if locked(m.group(1).strip("'\""), cwd):
             return MESSAGE
     for seg in segs:

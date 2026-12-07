@@ -2,7 +2,7 @@
 
 A kit for heavy Claude Code users: it remembers across sessions, stops the deletes and pushes you'd regret, and undoes what slipped through. Set up in a few questions, removed byte for byte, with a test behind every claim.
 
-Status: v0.1.1.
+Status: v0.1.2.
 
 ## Install
 
@@ -40,7 +40,7 @@ Recorded 2026-12-03 with Claude Code 2.1.335 by `demo/record.py`, which saves a 
 | `power-kit plan` shows every file and settings diff and changes nothing | `tests/test_installer.py` `test_plan_changes_nothing` |
 | Uninstall puts every byte back, on an empty machine and on one with settings | `test_byte_exact_on_empty_machine`, `test_byte_exact_with_existing_settings` |
 | Edits you make after install survive uninstall | `test_user_edit_after_install_is_kept` |
-| The rm guard blocks recursive deletes of home, root and system dirs, including inside `sh -c`, `bash -lc`, `eval`, `$(...)`, `if`/`for`/`while` and chained commands, after a `cd` (also inside a subshell), through a glob (`cd ~ && rm -rf *`), through `find -delete`, `find -exec rm` and `xargs rm`, and behind prefixes such as `sudo -u root` or `nice -n 10`; undo's own store and your Claude folder are protected too | `tests/test_guard_rm.py` `test_blocks_destructive` |
+| The rm guard blocks recursive deletes of home, root and system dirs, including inside `sh -c`, `bash -lc`, `eval`, `$(...)` and backticks (in double quotes too), `if`/`for`/`while` and chained commands, after a `cd` (also inside a subshell), through a glob (`cd ~ && rm -rf *`), through `find -delete`, `find -exec rm` and `xargs rm`, and behind prefixes such as `sudo -u root` or `nice -n 10`; undo's own store and your Claude folder are protected too | `tests/test_guard_rm.py` `test_blocks_destructive`, `test_substitution_in_double_quotes_blocked` |
 | Ordinary deletes still run | `test_allows_ordinary` |
 | Undo snapshots files before `rm`, `mv` onto a file, `>` truncation, and `git reset --hard`, `checkout`, `restore` and `clean`, and puts them back with modes and symlinks intact | `tests/test_undo.py`, one round trip per command |
 | A restore can itself be undone | `test_restore_is_undoable`, `test_tree_restore_is_undoable` |

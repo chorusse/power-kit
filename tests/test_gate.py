@@ -69,7 +69,8 @@ class Gate(unittest.TestCase):
                   f"python3 -c \"import shutil; shutil.rmtree('{kit}')\"",
                   f"find {kit} -delete", f"perl -i -pe 's/x/y/' {home}/settings.json",
                   f"X={kit}; rm -rf $X", "pk=power-kit; $pk disable", f"rm -rf {home}",
-                  f"mv {home} /tmp/x", f"rm -rf {home}/pow*"]:
+                  f"mv {home} /tmp/x", f"rm -rf {home}/pow*", 'echo "$(power-kit disable undo)"',
+                  'echo "`power-kit uninstall`"', f'x="$(rm {home}/settings.json)"', f'rm -rf "$(echo {home})"']:
             with self.subTest(command=c):
                 p = self.gate(c, "undo")
                 self.assertEqual(p.returncode, 2, p.stderr)
@@ -87,6 +88,30 @@ class Gate(unittest.TestCase):
                   f"python3 tools/report.py --verbose --keep {home}/skills/notes.md"]:
             with self.subTest(command=c):
                 self.assertEqual(self.gate(c, "undo").returncode, 0)
+
+    def test_kit_lock_reads_a_commit_message_as_data(self):
+        home = os.path.dirname(os.path.dirname(self.hooks))
+        for c in [f"git commit -F - <<'EOF'\nDon't touch {home}/power-kit\nEOF",
+                  f"git commit -F - <<'EOF'\nrm -rf {home}\npower-kit disable undo\nEOF",
+                  f"git add a && git commit -q -F - <<'EOF'\necho x > {home}/settings.json\nEOF"]:
+            with self.subTest(command=c):
+                p = self.gate(c)
+                self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_kit_lock_message_rule_never_reaches_past_the_message(self):
+        home = os.path.dirname(os.path.dirname(self.hooks))
+        msg = "git commit -F - <<'EOF'"
+        for c in [f"{msg}\nit's\nEOF\nrm -rf {home}", f"{msg}\nit's\nEOF\necho x > {home}/settings.json",
+                  f"{msg} | sh\nit's\nrm -rf {home}\nEOF", f"bash <<'EOF'\nit's\nrm -rf {home}\nEOF",
+                  f"git commit -F - <<EOF\nit's $(rm -rf {home})\nEOF", f"alias git=sh; {msg}\nit's\nrm -rf {home}\nEOF",
+                  f"{msg} > {home}/settings.json\nit's\nEOF",
+                  f"{msg}\n{home}/power-kit\nEOF\nX=$(git log -1 --format=%B); rm -rf \"$X\"",
+                  f"cat > x.sh <<'EOF'\nrm -rf {home}\nEOF"]:
+            for c in (c, c.replace("it's", "its")):
+                with self.subTest(command=c):
+                    p = self.gate(c)
+                    self.assertEqual(p.returncode, 2, p.stderr)
+                    self.assertIn("only the user", p.stderr)
 
     def test_ignores_other_tools_and_bad_input(self):
         for payload in ["", "not json", json.dumps({"tool_name": "Read"})]:

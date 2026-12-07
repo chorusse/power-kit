@@ -17,7 +17,7 @@ import os
 import re
 
 from guard_push import find_push, protected, UNREADABLE
-from shellparse import expand_home, follow_cd, name_of, normalise, read_command
+from shellparse import SUB, TICK, expand_home, follow_cd, name_of, normalise, read_command
 
 PUBLISH = {
     "npm": {"publish", "unpublish", "deprecate"}, "pnpm": {"publish"}, "yarn": {"publish"},
@@ -62,6 +62,7 @@ VALUE_OPTS = {"--otp", "--tag", "--manifest-path", "-w", "--workspace", "--prefi
               "--userconfig", "--cwd", "--dir"}
 PKG_RUN = {"npm", "pnpm", "yarn", "bun"}
 DEPTH = 3
+SUBSTITUTION = re.compile("|".join(map(re.escape, (SUB, TICK))))
 
 
 def dry_run(args):
@@ -111,7 +112,9 @@ def classify(name, args, cwd, depth):
     if dry_run(args):
         return None
     watched = name in PUBLISH or name in DEPLOY or name in SQL_CLIENTS or name in ("aws", "gcloud", "az")
-    if watched and any("$" in a or "`" in a for a in args):
+    # a $(...) is read for what it runs, so as an option's value it passes: docker run -v "$(pwd):/app"
+    shown = args if name in SQL_CLIENTS else [a for a in (SUBSTITUTION.sub("", a) for a in args) if a != "$"]
+    if watched and ("$" in subcommand(args) or any("$" in a or "`" in a for a in shown)):
         return f"{name} with a variable in its arguments, so it cannot be checked"
     first = subcommand(args)
     if name in PUBLISH:

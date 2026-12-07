@@ -213,10 +213,136 @@ def read_command(command, watched):
     return None
 
 
-def segments(command):
+def read_past_message(command):
+    """read_command for a guard that trusts strip_prose only with commit messages: if any comment
+    or cat/tee body came out too, the whole line is read."""
+    return read_command(command, lambda gone: bool(gone.strip()))
+
+
+# What segments() writes for $( and for a backtick: the ( splits an unquoted one into its own command,
+# and the $ stays in the words so a guard sees an operand it cannot read.
+SUB, TICK = " $ ( ", "\t$ ( "
+# "$(cat <<'EOF' ... EOF)" whole: how Claude passes a message or a body, so the text is data.
+CAT_DOC = re.compile(r"\s*cat\s*<<-?\s*(['\"]?)(\w+)\1[ \t]*\n(?:(?![ \t]*\2[ \t]*\n).*\n)*[ \t]*\2\s*")
+
+
+def unmarked(word):
+    """A word of segments() with its substitutions spelled as bash spells them."""
+    return word.replace(SUB, "$(").replace(TICK, "`")
+
+
+def past_single(text, i):
+    """The index after the '...' or $'...' that opens at i."""
+    ansi = i > 0 and text[i - 1] == "$"
+    i += 1
+    while i < len(text) and text[i] != "'":
+        i += 2 if ansi and text[i] == "\\" else 1
+    if i >= len(text):
+        raise ValueError("open quote")
+    return i + 1
+
+
+def past_tick(text, i):
+    """The index after the backtick that closes a substitution whose body starts at i."""
+    while i < len(text) and text[i] != "`":
+        i += 2 if text[i] == "\\" else 1
+    if i >= len(text):
+        raise ValueError("open backtick")
+    return i + 1
+
+
+def past_double(text, i, found):
+    """The index after the " that closes a string whose body starts at i. The body of each
+    substitution in it goes into found."""
+    while i < len(text) and text[i] != '"':
+        start = i
+        if text[i] == "\\":
+            i += 2
+        elif text.startswith("$(", i):
+            i = past_paren(text, i + 2)
+            found.append(text[start + 2:i - 1])
+        elif text[i] == "`":
+            i = past_tick(text, i + 1)
+            found.append(re.sub(r"\\([`\\$\"])", r"\1", text[start + 1:i - 1]))
+        else:
+            i += 1
+    if i >= len(text):
+        raise ValueError("open quote")
+    return i + 1
+
+
+def past_paren(text, i):
+    """The index after the ) that closes the $( whose body starts at i, read as bash reads it:
+    quotes start fresh inside, and comments and heredoc bodies hold no quotes."""
+    depth, docs = 1, []
+    while i < len(text):
+        c = text[i]
+        fresh = text[i - 1] in " \t" + SEPARATORS
+        if c == "\\":
+            i += 2
+        elif c == "'":
+            i = past_single(text, i)
+        elif c == '"':
+            i = past_double(text, i + 1, [])
+        elif c == "`":
+            i = past_tick(text, i + 1)
+        elif c == "#" and fresh:
+            i = text.find("\n", i)
+            if i < 0:
+                break
+        elif fresh and re.match(r"case\b", text[i:i + 5]):
+            break  # a case pattern's ) closes nothing: unreadable
+        elif text.startswith("<<<", i):
+            i += 3
+        elif text.startswith("<<", i):
+            m = re.match(r"<<-?\s*(?:'(\w+)'|\"(\w+)\"|\\?(\w+))", text[i:])
+            if not m:
+                break
+            docs.append(next(g for g in m.groups() if g))
+            i += m.end()
+        elif c == "\n" and docs:
+            for end in docs:
+                m = re.compile(r"\n[ \t]*" + end + r"(?=[ \t]*(?:\n|\)|$))").search(text, i)
+                if not m:
+                    raise ValueError("open heredoc")
+                i = m.end()
+            docs = []
+        else:
+            depth += (c == "(") - (c == ")")
+            i += 1
+            if depth == 0:
+                return i
+    raise ValueError("a substitution that cannot be read")
+
+
+def quoted_substitutions(text):
+    """The bodies of the $(...) and backticks inside text's double-quoted strings. Bash runs
+    them, but shlex gives the whole string back as one word."""
+    found, i = [], 0
+    if "$(" not in text and "`" not in text:
+        return found
+    while i < len(text):
+        if text[i] == "\\":
+            i += 2
+        elif text[i] == "'":
+            i = past_single(text, i)
+        elif text[i] == '"':
+            i = past_double(text, i + 1, found)
+        else:
+            i += 1
+    return found
+
+
+def is_cat_doc(body):
+    m = CAT_DOC.fullmatch(body)
+    return bool(m) and (m.group(1) != "" or not ("$(" in body or "`" in body))
+
+
+def segments(command, quoted=True):
     """Simple commands as word lists, prefixes stripped, sh -c and eval
-    bodies appended after the command that carries them."""
-    lex = shlex.shlex(command.replace("$(", " ( ").replace("`", " ( "),
+    bodies appended after the command that carries them, then (unless quoted
+    is False) the substitutions inside double quotes."""
+    lex = shlex.shlex(command.replace("$(", SUB).replace("`", TICK),
                       posix=True, punctuation_chars=PUNCT)
     lex.whitespace = " \t\r"
     lex.whitespace_split = True
@@ -225,19 +351,25 @@ def segments(command):
     for tok in list(lex) + [";"]:
         if set(tok) <= set(PUNCT):
             seg = strip_prefixes(words)
-            if seg:
+            if seg and seg != ["$"]:
                 out.append(seg)
             words = []
         else:
             words.append(tok)
-    for seg in list(out):
-        name = name_of(seg[0])
-        flag = next((i for i, a in enumerate(seg[1:], 1) if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a)), None)
-        if name in SHELLS and flag is not None:
-            if flag + 1 < len(seg):
-                out.extend(segments(seg[flag + 1]))
-        elif name == "eval":
-            out.extend(segments(" ".join(seg[1:])))
+    try:
+        for seg in list(out):
+            name = name_of(seg[0])
+            flag = next((i for i, a in enumerate(seg[1:], 1) if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a)), None)
+            if name in SHELLS and flag is not None:
+                if flag + 1 < len(seg):
+                    out.extend(segments(unmarked(seg[flag + 1]), quoted))
+            elif name == "eval":
+                out.extend(segments(unmarked(" ".join(seg[1:])), quoted))
+        for body in quoted_substitutions(command) if quoted else []:
+            if not is_cat_doc(body):
+                out.extend(segments(body))
+    except RecursionError:  # a crashed guard is skipped, so too deep to read must be unreadable instead
+        raise ValueError("nested too deep") from None
     return out
 
 
@@ -275,8 +407,9 @@ def glob_root(path):
 
 
 def follow_cd(cwd, args):
-    """The folder after `cd args`, from cwd."""
-    return os.path.normpath(os.path.join(cwd, expand_home(args[0], os.path.expanduser("~"))))
+    """The folder after `cd args`, from cwd; cwd when the words do not say where."""
+    dest = os.path.expandvars(expand_home(args[0], os.path.expanduser("~")))
+    return cwd if "$" in dest else os.path.normpath(os.path.join(cwd, dest))
 
 
 def undo_store():

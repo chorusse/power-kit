@@ -84,7 +84,10 @@ def targets(command, cwd):
     try:
         segs = segments(command)
     except ValueError:
-        segs = []
+        try:
+            segs = segments(command, quoted=False)
+        except ValueError:
+            segs = []
     for seg in segs:
         name, args = name_of(seg[0]), seg[1:]
         if name == "cd" and args:
@@ -175,7 +178,7 @@ def snapshot(paths, command, cwd, reason="before", trees=None, notes=None):
     manifest = {"id": sid, "time": ns / 1e9, "reason": reason, "command": redact(command),
                 "cwd": cwd, "entries": entries, "skipped": skipped}
     if trees:
-        failed = treesnap.keep_refs(sid, trees)  # held from the start, so a prune elsewhere cannot take them
+        failed = treesnap.hold_before(sid, trees)  # held from the start, so a prune elsewhere cannot take them
         trees = [t for t in trees if t["root"] not in failed]  # unheld: a prune could empty it, so never offered
         if notes is not None:
             notes += failed.values()

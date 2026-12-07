@@ -10,7 +10,7 @@ import json
 import os
 import re
 
-from shellparse import CLAUDE_HOME, expand_home, glob_root, name_of, operands, segments, undo_store
+from shellparse import CLAUDE_HOME, expand_home, glob_root, name_of, operands, read_past_message, undo_store
 
 PROTECTED = {"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64",
              "/opt", "/proc", "/root", "/sbin", "/srv", "/sys", "/usr", "/var",
@@ -87,10 +87,10 @@ def check(command, home, cwd, extra=()):
     by then (a cd inside a subshell does not move the outer shell), and a cd
     the guard cannot follow (cd -, popd) makes relative operands unreadable.
     """
-    try:
-        segs = segments(command)
-    except ValueError:
+    got = read_past_message(command)
+    if got is None:
         return UNPARSED if re.search(r"\brm\b", command) else None
+    segs, _ = got
     places = [cwd]
     for seg in segs:
         name, args = name_of(seg[0]), seg[1:]

@@ -3,7 +3,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hooks"))
-from shellparse import SECRETS, expand_home, operands, redact, segments  # noqa: E402
+from shellparse import SECRETS, expand_home, operands, quoted_substitutions, redact, segments  # noqa: E402
 
 
 class Parse(unittest.TestCase):
@@ -18,6 +18,21 @@ class Parse(unittest.TestCase):
     def test_prefixes_dropped_and_shells_unwrapped(self):
         self.assertEqual(segments("sudo FOO=1 rm a; bash -c 'rm b'"),
                          [["rm", "a"], ["bash", "-c", "rm b"], ["rm", "b"]])
+
+    def test_substitutions_in_double_quotes(self):
+        for text, want in {
+                'echo "$(rm a)"': ["rm a"], 'echo "`rm a`"': ["rm a"], "echo '$(rm a)'": [], "echo '\"$(rm a)\"'": [], 'echo "\\$(rm a)"': [],
+                'echo "\\`rm a\\`"': [], 'x="${y:-$(rm a)}"': ["rm a"], 'echo "$(cd "/x y" && rm a)"': ['cd "/x y" && rm a'],
+                'echo "$(b "c)" && rm a)"': ['b "c)" && rm a'], 'echo "$(b "$(c "d e")" f)"': ['b "$(c "d e")" f'],
+                'echo "$(a; (b); rm c)"': ["a; (b); rm c"], 'echo "$(a # it\'s )\nrm b)"': ["a # it's )\nrm b"],
+                'echo "$(cat <<EOF\n)\"\nEOF\nrm a)"': ['cat <<EOF\n)"\nEOF\nrm a'],
+                "echo $'it\\'s' \"$(rm a)\"": ["rm a"], 'echo "$(a)" "$(b)"': ["a", "b"],
+                'echo "`echo \\`rm a\\``"': ["echo `rm a`"]}.items():
+            with self.subTest(text=text):
+                self.assertEqual(quoted_substitutions(text), want)
+        for text in ['echo "$(case x in x) rm a;; esac)"', 'echo "$(rm a"', 'echo "`rm a"', 'echo "$(cat <<EOF\nrm a)"']:
+            with self.subTest(text=text):
+                self.assertRaises(ValueError, quoted_substitutions, text)
 
     def test_redact_masks_named_secrets(self):
         cases = {"TOKEN=abc123opaque ./deploy.sh": "TOKEN=[redacted] ./deploy.sh",

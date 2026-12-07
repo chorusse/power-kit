@@ -99,6 +99,56 @@ class Bites(unittest.TestCase):
             with self.subTest(command=c):
                 self.assertEqual(run(c)[0], 0, c)
 
+    def test_substitution_in_double_quotes_blocked(self):
+        for c in ['echo "$(rm -rf ~)"', 'echo "`rm -rf ~`"', 'x="$(rm -rf ~)"', 'rm -rf "$(echo ~)"', 'rm -rf "`echo ~`"',
+                  'rm -rf "$(echo ~)/"', "rm -rf build $(echo ~)", "rm -rf build/`x`", 'echo "${x:-$(rm -rf ~)}"',
+                  'echo "$(echo "$(rm -rf ~)")"', 'echo "$(cd "/x y" && rm -rf ~)"', "bash -c 'echo \"$(rm -rf ~)\"'",
+                  "bash -c 'echo \"`rm -rf ~`\"'", 'echo "$(b "c)" && rm -rf ~)"', 'cd "$(x)" && rm -rf *',
+                  'echo "$(case x in x) rm -rf ~;; esac)"', 'echo "$(cat <<EOF\n$(rm -rf ~)\nEOF\n)"',
+                  'echo "$(cat <<\'EOF\'\nx\nEOF\nrm -rf ~)"', 'sh -c "$(cat <<\'EOF\'\nrm -rf ~\nEOF\n)"',
+                  'eval "$(cat <<\'EOF\'\nrm -rf ~\nEOF\n)"', 'find "$(echo ~)" -delete', 'echo "$(find ~ -delete)"',
+                  'git commit -m "$(rm -rf ~)"', 'echo "$(git log)" "$(rm -rf ~)"']:
+            with self.subTest(command=c):
+                self.assertEqual(run(c)[0], 2, c)
+
+    def test_nesting_too_deep_to_read_blocked(self):
+        deep = 'echo "$(' * 1500 + "x" + ')"' * 1500
+        for c in [deep + "; rm -rf ~", deep.replace("x", "rm -rf ~"), "eval " * 1200 + "rm -rf ~"]:
+            code, err = run(c)
+            self.assertEqual(code, 2, err[:200])
+            self.assertIn("could not read this command safely", err)
+
+    def test_harmless_substitution_in_double_quotes_allowed(self):
+        for c in ['echo "$(date)"', 'echo "$(rm -rf build)"', "echo '$(rm -rf ~)'", 'echo "\\$(rm -rf ~)"',
+                  'git commit -m "$(cat <<\'EOF\'\nDon\'t rm -rf ~\nrm -rf ~\nEOF\n)"', 'echo "$((1 + 2))" && rm -rf build',
+                  'cp "$(which x)" . && rm -rf build', "x=`date`; rm -rf build", "sh -c 'echo `date`; rm -rf build'"]:
+            with self.subTest(command=c):
+                self.assertEqual(run(c)[0], 0, c)
+
+    def test_commit_message_is_data(self):
+        for c in ["git commit -F - <<'EOF'\nrm -rf ~\nEOF", "git commit -F - <<'EOF'\nit's why\nrm -rf ~\nEOF",
+                  "cd . && git add a.py && git commit -q -F - <<'EOF'\nStop rm\nfind / -delete\nEOF",
+                  "git tag -a v1 -F - <<\"EOF\"\nrm -rf /\nEOF"]:
+            with self.subTest(command=c):
+                code, err = run(c)
+                self.assertEqual(code, 0, err)
+
+    def test_message_rule_never_hides_a_delete(self):
+        for c in ["git commit -F - <<EOF\nit's $(rm -rf ~)\nEOF", "git commit -F - <<'EOF' > >(sh)\nit's\nrm -rf ~\nEOF",
+                  "git commit -F - <<'EOF' | sh\nit's\nrm -rf ~\nEOF", "bash <<'EOF'\nrm -rf ~ # it's\nEOF",
+                  "echo git commit -F - <<'EOF'\nit's\nEOF\nrm -rf ~", "git commit -F - <<'EOF'\nit's\nEOF\nrm -rf ~",
+                  "echo ${x:-a; git commit -F - <<'EOF'\n}; rm -rf ~; echo ${x:-\nEOF\n} # it's",
+                  "git(){ sh; }; git commit -F - <<'EOF'\nit's\nrm -rf ~\nEOF",
+                  "alias git=sh; git commit -F - <<'EOF'\nit's\nrm -rf ~\nEOF",
+                  "PATH=/tmp/x:$PATH git commit -F - <<'EOF'\nit's\nrm -rf ~\nEOF",
+                  "git -c core.editor=sh commit -F - <<'EOF'\nit's\nrm -rf ~\nEOF",
+                  "echo hi\ngit commit -F - <<'EOF'\nit's\nrm -rf ~\nEOF",
+                  "cd . && exec git commit -F - <<'EOF'\nit's\nrm -rf ~\nEOF",
+                  "cat > x.sh <<'EOF'\nrm -rf ~\nEOF"]:
+            for c in (c, c.replace("it's", "its")):
+                with self.subTest(command=c):
+                    self.assertEqual(run(c)[0], 2, c)
+
     def test_message_names_way_out(self):
         _, err = run("rm -rf ~")
         self.assertEqual(err.strip(), f"{HOME} is protected, so the kit stopped this rm -rf. "

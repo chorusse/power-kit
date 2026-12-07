@@ -13,6 +13,8 @@ HELD = [
     "git commit -F - <<'EOF' | sh\nnpm publish\nEOF", "git commit -F - <<'EOF'\nok\nEOF\nnpm publish",
     "bash <<'EOF'\nnpm publish\nEOF",
 
+    'echo "$(npm publish)"', 'echo "`npm publish`"', 'x="$(cd sub && npm publish)"', 'npm "$(echo publish)"',
+    "npm $(echo publish)", 'psql -c "$(cat wipe.sql)"', 'psql -c "$(./build-sql)"', "bash -c 'echo \"$(npm publish)\"'",
     "npm publish", "pnpm publish --access public", "cargo publish", "twine upload dist/*",
     "python3 -m twine upload dist/*", "docker push me/app:1", "docker buildx build --push .",
     "gh release create v1.0", "npx wrangler deploy", "wrangler pages deploy out", "kubectl apply -f k8s/",
@@ -38,6 +40,8 @@ ALLOWED = [
     "git commit -q -F - <<'EOF'\nDon't npm publish or psql DROP TABLE before review\nEOF",  # a commit message is data
     "git commit -q -F - <<'EOF'\nnpm publish\npsql -c 'DROP TABLE users'\nEOF",  # with or without a '
 
+    'docker run -v "$(pwd)":/app img', "docker run -v $(pwd):/app img", 'echo "$(npm test)"',
+    'gh pr create --body "$(cat <<\'EOF\'\nnpm publish\nEOF\n)"',
     "npm install", "npm test", "npm publish --dry-run", "kubectl get pods",
     "kubectl apply --dry-run=client -f k8s/", "terraform plan", "helm list", "docker build .",
     "psql -c 'SELECT * FROM users'", "psql -c 'DELETE FROM users WHERE id = 1'",

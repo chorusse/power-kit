@@ -14,6 +14,13 @@ def git(cwd, *args):
                            *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
 
 
+def write_tree(root, files):
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+
+
 class Release(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -27,10 +34,7 @@ class Release(unittest.TestCase):
             "README.md": "A kit.\n",
             "hooks/a.py": "x = 1\n",
         }
-        for rel, text in files.items():
-            p = self.repo / rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(text)
+        write_tree(self.repo, files)
         git(self.repo, "init", "-q")
         self.commit()
 
@@ -123,10 +127,7 @@ class ShipCheckSweep(unittest.TestCase):
         src = pathlib.Path(__file__).resolve().parent.parent
         files = {".ship-check": (src / ".ship-check").read_text(), "tools/release.py": (src / "tools/release.py").read_text(),
                  "tools/mutate.py": "", "tests/__init__.py": "", "tests/test_ok.py": "", **files}
-        for rel, text in files.items():
-            p = root / rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(text)
+        write_tree(root, files)
         return root
 
     def run_check(self, root):

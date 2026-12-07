@@ -268,6 +268,10 @@ class Shadow:
         self.git("update-ref", "refs/power-kit/head", commit)
         return commit, big
 
+    def hold(self, sid, side, commit):
+        """Keep one side of a snapshot from being pruned; each repo has its own store, so a name per side is enough."""
+        self.git("update-ref", f"refs/power-kit/snaps/{sid}/{side}", commit)
+
     def own_uncommitted(self, tree):
         """Copy into this store every blob of the tree that the repo's HEAD
         does not hold and that this store does not already hold: the repo may
@@ -375,21 +379,17 @@ def finish(sid, tree, max_file, message):
         if after == tree["before"]:
             return False
         try:
-            sh.git("update-ref", "--stdin", stdin=f"update refs/power-kit/snaps/{sid}/after {after}\n".encode())
-        except Skip:
+            sh.hold(sid, "after", after)
+        except (Skip, OSError, subprocess.SubprocessError):
             return True  # not held, so not recorded
         tree["after"] = after
         return True
 
 
-def keep_refs(sid, trees):
-    """Hold a snapshot's before commits (finish() holds each after commit); each repo has its
-    own store, so one name per side is enough. Returns {root: why} for the repos not held."""
-    by_root = {t["root"]: t for t in trees}
-
-    def hold(sh):
-        sh.git("update-ref", "--stdin", stdin=f"update refs/power-kit/snaps/{sid}/before {by_root[sh.root]['before']}\n".encode())
-    return each(by_root, hold)
+def hold_before(sid, trees):
+    """Hold a snapshot's before commits; finish() holds each after. Returns {root: why} for the repos not held."""
+    before = {t["root"]: t["before"] for t in trees}
+    return each(before, lambda sh: sh.hold(sid, "before", before[sh.root]))
 
 
 def collect(roots):

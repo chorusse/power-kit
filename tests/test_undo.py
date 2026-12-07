@@ -397,7 +397,7 @@ class TreeUndo(unittest.TestCase):
         real = treesnap.Shadow.git
 
         def flaky(sh, *args, **kw):
-            if args[:2] == ("update-ref", "--stdin") or (args[0] == "for-each-ref" and "snaps" in args[-1]):
+            if (args[0] == "update-ref" and "/snaps/" in args[1]) or (args[0] == "for-each-ref" and "snaps" in args[-1]):
                 raise treesnap.Skip("no whole-project snapshot of the repo: git failed")
             return real(sh, *args, **kw)
         for name, change in (("changed", True), ("unchanged", False)):
@@ -433,13 +433,34 @@ class TreeUndo(unittest.TestCase):
         finally:
             undo.after = real_after
 
+    def test_a_disk_error_holding_the_after_snapshot_keeps_the_restore_point(self):
+        import shellparse
+        import treesnap
+        real = treesnap.Shadow.hold
+
+        def full(sh, sid, side, commit):
+            raise OSError("disk full")
+        shellparse.CALL = {"tool_use_id": "toolu_disk"}
+        undo.watch("python3 gen.py", self.work)
+        self.write("src/app.py", b"print('changed')\n")
+        treesnap.Shadow.hold = full
+        try:
+            undo.after(shellparse.pending_path("toolu_disk"))
+        finally:
+            treesnap.Shadow.hold, shellparse.CALL = real, None
+        m = undo.listing()[-1]
+        self.assertNotIn("after", m["trees"][0])
+        undo.restore(m["id"])
+        with open(os.path.join(self.work, "src/app.py"), "rb") as f:
+            self.assertEqual(f.read(), b"print('v1')\n")
+
     def test_a_before_snapshot_that_cannot_be_held_is_not_offered(self):
         import shellparse
         import treesnap
         real = treesnap.Shadow.git
 
         def flaky(sh, *args, **kw):
-            if args[:2] == ("update-ref", "--stdin"):
+            if (args[0] == "update-ref" and "/snaps/" in args[1]):
                 raise treesnap.Skip("no whole-project snapshot of the repo: another snapshot held it")
             return real(sh, *args, **kw)
         sid_count = len(undo.listing())

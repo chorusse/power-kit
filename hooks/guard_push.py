@@ -276,10 +276,16 @@ class Stage(str):
     """Reasons a git add or git commit stopped, as opposed to a push."""
 
 
+def git_folder(args, cwd):
+    """The folder git works in: -C, followed as a cd is."""
+    gdir = next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "-C"), None)
+    return follow_cd(cwd, [gdir]) if gdir else cwd
+
+
 def check_stage(args, cwd, home):
     """Reasons to stop a git add or git commit, git aliases expanded."""
-    gdir = next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "-C"), None)
-    where = os.path.normpath(os.path.join(cwd, expand_home(gdir, home))) if gdir else cwd
+    where = git_folder(args, cwd)
+    args = [a for a in args if a != "$"]  # where a $( stood
     if git(where, "rev-parse", "--git-dir") is None:
         return []
     expanded = expand_alias(where, args) or args
@@ -295,8 +301,8 @@ def check_stage(args, cwd, home):
 def find_push(args, cwd, home):
     """(push, repo folder) for git words that push, git aliases expanded;
     (UNREADABLE, folder) for a shell alias; (None, None) otherwise."""
-    gdir = next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "-C"), None)
-    where = os.path.normpath(os.path.join(cwd, expand_home(gdir, home))) if gdir else cwd
+    where = git_folder(args, cwd)
+    args = [a for a in args if a != "$"]  # where a $( stood
     if git(where, "rev-parse", "--git-dir") is None:
         return None, None
     expanded = expand_alias(where, args)
