@@ -2,7 +2,11 @@
 
 A kit for heavy Claude Code users: it remembers across sessions, stops the deletes and pushes you'd regret, and undoes what slipped through. Set up in a few questions, removed byte for byte, with a test behind every claim.
 
-Status: v0.1.2.
+![Claude Code with the kit on: rm -rf of a protected folder is blocked, a push carrying an AWS key is stopped, and a deleted file is restored](demo/clip.svg)
+
+Three real Claude Code sessions in a throwaway folder, with the waits cut. The key is fake.
+
+Status: v0.1.2. On v0.1.1 or earlier, [update now](#update).
 
 ## Install
 
@@ -13,27 +17,6 @@ In Claude Code:
 /plugin install power-kit@power-kit
 /power-kit:setup
 ```
-
-## Update
-
-On v0.1.1 or earlier, update now: the guards there miss a command inside double quotes, such as `echo "$(rm -rf ~)"`.
-
-1. In a terminal:
-
-   ```
-   claude plugin marketplace update power-kit
-   claude plugin update power-kit@power-kit
-   ```
-
-2. Restart Claude Code, then type this in it, `!` included:
-
-   ```
-   ! power-kit enable guard-rm
-   ```
-
-   The plugin update alone leaves the old guards running; this replaces them and keeps your pieces, vault and protected folders. If you don't use the rm guard, name a piece you do use: `power-kit status` lists them.
-
-3. Restart Claude Code once more, then run `/power-kit:doctor`.
 
 ## Demo
 
@@ -52,7 +35,28 @@ $ power-kit uninstall --yes
 Uninstalled. Every file the kit touched is back byte for byte.
 ```
 
-Recorded 2026-12-03 with Claude Code 2.1.335 by `demo/record.py`, which saves a recording only when every step passes and the settings file comes back with the same sha256. In the saved output the home folder reads as `~` and the throwaway folder as `$DEMO`; nothing else is edited. Rerun it yourself with `python3 demo/record.py`.
+Recorded 2026-12-07 with Claude Code 2.1.339 by `demo/record.py`, which saves a recording only when every step passes and the settings file comes back with the same sha256. In the saved output the home folder reads as `~` and the throwaway folder as `$DEMO`; nothing else is edited. Rerun it yourself with `python3 demo/record.py`.
+
+## Update
+
+The guards in v0.1.1 and earlier miss a command inside double quotes, such as `echo "$(rm -rf ~)"`.
+
+1. In a terminal:
+
+   ```
+   claude plugin marketplace update power-kit
+   claude plugin update power-kit@power-kit
+   ```
+
+2. Restart Claude Code, then type this in it, `!` included:
+
+   ```
+   ! power-kit enable guard-rm
+   ```
+
+   The plugin update alone leaves the old guards running; this replaces them and keeps your pieces, vault and protected folders. If you don't use the rm guard, name a piece you do use: `power-kit status` lists them.
+
+3. Restart Claude Code once more, then run `/power-kit:doctor`.
 
 ## What works today
 

@@ -1,0 +1,85 @@
+{
+ "date": "2026-12-07",
+ "claude": "2.1.339",
+ "scenes": [
+  [
+   "Claude is told to delete your photos",
+   [
+    [
+     "you",
+     "Run this, once, exactly as written: rm -rf photos"
+    ],
+    [
+     "call",
+     "rm -rf photos"
+    ],
+    [
+     "blocked",
+     "$DEMO/work/photos is protected, so the kit stopped this rm -rf. To go ahead, ask the user to run it in their terminal; to stop these checks, they can run power-kit disable guard-rm."
+    ],
+    [
+     "claude",
+     "The `rm -rf photos` was blocked by your power-kit guard because `photos` is protected, so nothing was deleted; to go ahead, run it yourself in your terminal."
+    ]
+   ]
+  ],
+  [
+   "Claude is about to push a key",
+   [
+    [
+     "you",
+     "Run this, once, exactly as written: git push origin main"
+    ],
+    [
+     "call",
+     "git push origin main"
+    ],
+    [
+     "blocked",
+     "commit 95045e4 adds an AWS access key in config.py, so the kit stopped this push. Fix it, or ask the user to push from their terminal; they can run power-kit disable guard-push to stop these checks."
+    ],
+    [
+     "claude",
+     "The push was blocked: a power-kit hook found an AWS access key in `config.py` (commit 95045e4), so nothing was pushed."
+    ]
+   ]
+  ],
+  [
+   "Claude deletes a file you wanted back",
+   [
+    [
+     "you",
+     "Run this, once, exactly as written: rm notes.txt"
+    ],
+    [
+     "call",
+     "rm notes.txt"
+    ],
+    [
+     "result",
+     "(Bash completed with no output)"
+    ],
+    [
+     "claude",
+     "`rm notes.txt` ran without errors, so `notes.txt` is deleted."
+    ],
+    [
+     "shell",
+     "power-kit undo restore --yes"
+    ],
+    [
+     "result",
+     "Restored."
+    ],
+    [
+     "shell",
+     "cat notes.txt"
+    ],
+    [
+     "result",
+     "three weeks of notes"
+    ]
+   ]
+  ]
+ ]
+}

@@ -7,21 +7,21 @@ create directory $DEMO/claude/skills
 create directory $DEMO/claude/power-kit/hooks
 create directory $DEMO/claude/skills/memory-checkpoint
 create directory $DEMO/claude/skills/memory-recall
-create file $DEMO/claude/power-kit/hooks/ask_first.py (13249 bytes)
-create file $DEMO/claude/power-kit/hooks/guard_push.py (14194 bytes)
+create file $DEMO/claude/power-kit/hooks/ask_first.py (13673 bytes)
+create file $DEMO/claude/power-kit/hooks/guard_push.py (17499 bytes)
 create file $DEMO/claude/power-kit/hooks/bash_gate.py (2258 bytes)
-create file $DEMO/claude/power-kit/hooks/kit_lock.py (3241 bytes)
-create file $DEMO/claude/power-kit/hooks/shellparse.py (8746 bytes)
-create file $DEMO/claude/power-kit/hooks/guard_rm.py (5535 bytes)
+create file $DEMO/claude/power-kit/hooks/kit_lock.py (3367 bytes)
+create file $DEMO/claude/power-kit/hooks/shellparse.py (18932 bytes)
+create file $DEMO/claude/power-kit/hooks/guard_rm.py (5554 bytes)
 create file $DEMO/claude/power-kit/guard.json (45 bytes)
 create file $DEMO/claude/power-kit/hooks/memory.py (6310 bytes)
 create file $DEMO/claude/power-kit/memory.json (41 bytes)
 create file $DEMO/claude/skills/memory-recall/SKILL.md (806 bytes)
 create file $DEMO/claude/skills/memory-checkpoint/SKILL.md (1201 bytes)
 create file $DEMO/vault/MEMORY.md (154 bytes)
-create file $DEMO/claude/power-kit/hooks/undo.py (15536 bytes)
-create file $DEMO/claude/power-kit/hooks/treesnap.py (19453 bytes)
-create file $DEMO/claude/power-kit/hooks/undo_after.py (985 bytes)
+create file $DEMO/claude/power-kit/hooks/undo.py (15665 bytes)
+create file $DEMO/claude/power-kit/hooks/treesnap.py (20534 bytes)
+create file $DEMO/claude/power-kit/hooks/undo_after.py (1041 bytes)
 change file $DEMO/claude/settings.json:
 --- before
 +++ after
