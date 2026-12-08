@@ -43,14 +43,44 @@ class Gate(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(len(self.snapshots()), 1)
 
-    def test_crashing_piece_is_skipped_not_blocking(self):
-        with open(os.path.join(self.hooks, "guard_rm.py"), "w") as f:
-            f.write("def block(command, cwd):\n    raise RuntimeError('boom')\n")
-        open(os.path.join(self.work, "f.txt"), "w").close()
-        p = self.gate("rm f.txt", "guard-rm", "undo")
+    def break_piece(self, module, func):
+        with open(os.path.join(self.hooks, module + ".py"), "w") as f:
+            f.write(f"def {func}(command, cwd):\n    raise RuntimeError('boom')\n")
+
+    def test_crashing_guard_blocks(self):
+        self.break_piece("guard_rm", "block")
+        p = self.gate("ls", "guard-rm")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("guard-rm could not check this command (RuntimeError: boom)", p.stderr)
+
+    def test_crashing_ask_first_holds(self):
+        self.break_piece("ask_first", "ask")
+        p = self.gate("ls", "ask-first")
+        out = json.loads(p.stdout)["hookSpecificOutput"]
+        self.assertEqual((p.returncode, out["permissionDecision"]), (0, "ask"))
+
+    def test_crashing_undo_is_skipped(self):
+        self.break_piece("undo", "watch")
+        p = self.gate("ls", "undo")
         self.assertEqual(p.returncode, 0)
-        self.assertIn("power-kit guard-rm: skipped after an error (boom)", p.stderr)
-        self.assertEqual(len(self.snapshots()), 1)
+        self.assertIn("power-kit undo: skipped after an error (boom)", p.stderr)
+
+    def test_kit_lock_sees_braces_and_linked_settings(self):
+        home = os.path.dirname(os.path.dirname(self.hooks))
+        dotfiles = os.path.join(self.tmp.name, "dotfiles.json")
+        open(dotfiles, "w").close()
+        os.symlink(dotfiles, os.path.join(home, "settings.json"))
+        for c in [f"cp {home}/settings.json{{.bak,}}", f"echo x > {home}/settings.json", f"rm {dotfiles}"]:
+            with self.subTest(command=c):
+                self.assertEqual(self.gate(c).returncode, 2)
+
+    def test_kit_lock_follows_the_folder_of_a_redirect(self):
+        home = os.path.dirname(os.path.dirname(self.hooks))
+        for c in [f"cd {home} && echo x > settings.json", f"cd {home} && > settings.json",
+                  "power-kit disable guard-rm # it's\necho 'open"]:
+            with self.subTest(command=c):
+                self.assertEqual(self.gate(c).returncode, 2)
+        self.assertEqual(self.gate(f"(cd {home} && ls); echo x > settings.json").returncode, 0)
 
     def test_only_named_pieces_run(self):
         os.makedirs(os.path.join(self.work, "keep"))
@@ -85,6 +115,7 @@ class Gate(unittest.TestCase):
                   "echo $PATH && power-kit status", f"rm -rf {home}/skills/old-skill",
                   "cd ~/power-kit && python3 tools/mutate.py --verbose", "sed -i 's/a$/b/' power-kit/README.md",
                   "rm -f /tmp/x_$$ power-kit/y", "python3 -u script.py --keep",
+                  f'"$HOME/bin/tool" {home}/skills/x',
                   f"python3 tools/report.py --verbose --keep {home}/skills/notes.md"]:
             with self.subTest(command=c):
                 self.assertEqual(self.gate(c, "undo").returncode, 0)

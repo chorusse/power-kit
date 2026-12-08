@@ -263,6 +263,7 @@ class RoundTrip(unittest.TestCase):
                               "tool_input": {"command": "power-kit disable undo"}})
         p = subprocess.run(shlex.split(cmd), input=payload, capture_output=True, text=True)
         self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("only the user", p.stderr)
 
     def test_installed_hook_bites(self):
         k.install(self.home, ["guard-rm"])

@@ -32,6 +32,9 @@ HELD = [
     "npm -w pkg publish", "npm --prefix sub publish", "docker --context prod push img",
     "npm publish --dry-run=false", "npm --otp 123456 publish", "cargo --manifest-path x/Cargo.toml publish",
     "npm --loglevel silly publish", "npm --otp 1 --tag beta --registry r publish", "make release", "make ENV=prod",
+    "# don't npm publish yet\nnpm publish\n# that's all", "kubectl -n prod \\\n delete pod x", "npm \\\n publish",
+    "gh repo create x --public --source=. --push", "gh repo create x --public", "gh repo edit --visibility public",
+    "npm publish >/dev/null 2>&1", "(cd /tmp); npm run ship",
     "npm publish # it's ready", "n''pm pub''lish\necho it's", "cat <<'EOF' > >(sh)\ndon't\nnpm publish\nEOF",
     "cat <<E\"O\"F\nit's\nEOF\nnpm publish", "echo ${x:- #foo}; npm publish\n# it's", "cat <<EOF\n`npm publish`\nEOF\necho it's",
     "cat x; python3 <<EOF\nos.system('npm publish')  # it's\nEOF", "psql app <<SQL\n-- don't\nDROP TABLE t;\nSQL",
@@ -131,6 +134,15 @@ class AskFirstPush(unittest.TestCase):
         for command in ["git push origin feature", "git push -u origin feature", "git push"]:
             with self.subTest(command=command):
                 self.assertEqual(self.decision(command), (0, None))
+
+    def test_a_cd_or_checkout_never_hides_a_protected_push(self):
+        self.git("switch", "-qc", "feature")
+        for command in ["(cd /tmp && ls); git push origin main", "cd /tmp && cd - && git push origin main",
+                        'cd "$X" && git push', "git checkout main && git push", "git push origin 'refs/heads/*'",
+                        "B=main; git push origin HEAD:$B",
+                        "git commit -m \"Fix\n\nCloses #12\"\ngit push origin main\ngh pr comment 12 --body \"x\n\nSee #12\""]:
+            with self.subTest(command=command):
+                self.assertEqual(self.decision(command), (0, "ask"))
 
     def test_stash_push_and_dry_run_push_go_through(self):
         for command in ["git stash push -m wip", "git push --dry-run origin main", "git push -n origin main"]:

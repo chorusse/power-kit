@@ -4,8 +4,9 @@ turn the kit off) and then the installed pieces named on its command line, in
 a single process. Guards run first and the first block
 wins (exit 2, message on stderr), so a blocked command never costs a
 snapshot; then ask-first, whose hold becomes Claude Code's permission prompt
-(permissionDecision "ask"); undo runs last. A piece that crashes is skipped and named on
-stderr; it never takes the others down or blocks the command by accident.
+(permissionDecision "ask"); undo runs last. A guard that crashes blocks and a
+crashed ask-first holds, since neither can say the command is safe; a crashed
+undo is skipped and named on stderr.
 """
 import importlib
 import json
@@ -33,6 +34,14 @@ def main(names):
         try:
             message = getattr(importlib.import_module(module), func)(*call)
         except Exception as e:
+            unchecked = (f"power-kit {name} could not check this command ({type(e).__name__}: {e}), so it ")
+            if func == "block":
+                print(unchecked + "stopped it. Ask the user to run it in their terminal; power-kit doctor checks the kit.",
+                      file=sys.stderr)
+                return 2
+            if func == "ask":
+                holds.append(unchecked + "waits for the user's yes.")
+                continue
             print(f"power-kit {name}: skipped after an error ({e}). power-kit doctor checks it.", file=sys.stderr)
             continue
         if message and func == "watch":  # a watcher returns a note for Claude, never a block

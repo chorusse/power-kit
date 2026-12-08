@@ -16,8 +16,8 @@ import json
 import os
 import re
 
-from guard_push import find_push, protected, UNREADABLE
-from shellparse import SUB, TICK, expand_home, follow_cd, name_of, normalise, read_command
+from guard_push import destinations, find_push, git_calls, protected, UNREADABLE
+from shellparse import expand_home, follow, name_of, normalise, read_command, unknown, without_substitutions
 
 PUBLISH = {
     "npm": {"publish", "unpublish", "deprecate"}, "pnpm": {"publish"}, "yarn": {"publish"},
@@ -62,7 +62,6 @@ VALUE_OPTS = {"--otp", "--tag", "--manifest-path", "-w", "--workspace", "--prefi
               "--userconfig", "--cwd", "--dir"}
 PKG_RUN = {"npm", "pnpm", "yarn", "bun"}
 DEPTH = 3
-SUBSTITUTION = re.compile("|".join(map(re.escape, (SUB, TICK))))
 
 
 def dry_run(args):
@@ -107,16 +106,16 @@ def classify(name, args, cwd, depth):
     """Why this one simple command waits for the user, or None."""
     name, args = unwrap(name, args)
     w = words(args)
-    if "$" in name and RISKY_WORDS & set(w):
+    if unknown(name) and RISKY_WORDS & set(w):
         return f"{name} {' '.join(w[:2])}: a command held in a variable, so it cannot be checked"
     if dry_run(args):
         return None
     watched = name in PUBLISH or name in DEPLOY or name in SQL_CLIENTS or name in ("aws", "gcloud", "az")
     # a $(...) is read for what it runs, so as an option's value it passes: docker run -v "$(pwd):/app"
-    shown = args if name in SQL_CLIENTS else [a for a in (SUBSTITUTION.sub("", a) for a in args) if a != "$"]
-    if watched and ("$" in subcommand(args) or any("$" in a or "`" in a for a in shown)):
-        return f"{name} with a variable in its arguments, so it cannot be checked"
+    shown = args if name in SQL_CLIENTS else without_substitutions(args)
     first = subcommand(args)
+    if watched and (unknown(first) or any(map(unknown, shown))):
+        return f"{name} with a variable in its arguments, so it cannot be checked"
     if name in PUBLISH:
         hit = first if first in PUBLISH[name] else next((x for x in w[:3] if x in PUBLISH[name]), None)
         if hit:
@@ -129,6 +128,10 @@ def classify(name, args, cwd, depth):
         return f"{name} build --push (publish)"
     if name == "gh" and w[:2] in (["release", "create"], ["release", "upload"], ["release", "delete"]):
         return f"gh {' '.join(w[:2])} (publish)"
+    if name == "gh" and w[:2] == ["repo", "create"] and {"--public", "--push"} & set(args):
+        return "gh repo create (publish)"
+    if name == "gh" and w[:2] == ["repo", "edit"] and ("--visibility=public" in args or "public" in w):
+        return "gh repo edit --visibility public (publish)"
     if name == "gh" and w[:2] == ["workflow", "run"]:
         return "gh workflow run (deploy)"
     if name in DEPLOY:
@@ -238,7 +241,7 @@ def judge(command, cwd, depth=0):
         names = set(re.findall(r"[\w.:-]+", normalise(command)))
         hit = sorted(names & watched_names()) or (["git push"] if {"git", "push"} <= names else [])
         return f"a command naming {hit[0]} that could not be read (could not be checked)" if hit else None
-    segs, command = got
+    segs, command = got.segs, got.text
     home = os.path.expanduser("~")
     if any(name_of(seg[0]) in SQL_CLIENTS for seg in segs):
         # the whole line, and files fed in by < or cat: SQL can arrive in a heredoc or a pipe
@@ -248,33 +251,33 @@ def judge(command, cwd, depth=0):
             read(os.path.join(cwd, expand_home(p, home))) for p in fed))
         if m:
             return f"a database client running {m.group(0).strip()[:40]} (destructive database change)"
-    for seg in segs:
-        name, args = name_of(seg[0]), seg[1:]
-        if name == "cd" and args:
-            cwd = follow_cd(cwd, args)
-            continue
-        if name == "git":
-            push, where = find_push(args, cwd, home)
+    for args, repos, moves, unclear in git_calls(segs, cwd):
+        if unclear and "push" in args:
+            return "a git push from a folder that cannot be worked out (could not be checked)"
+        for where in repos:
+            push = find_push(args, where)
             if push == UNREADABLE:
                 return "a git alias that runs a shell command (could not be checked)"
             if push and not push["dry"]:
-                why = protected_push(push, where)
+                why = protected_push(push, where, moves[where].on if where in moves else None)
                 if why:
                     return why
+    for seg, places in follow(segs, cwd):
+        if name_of(seg[0]) == "git":
             continue
-        why = classify(name, args, cwd, depth)
-        if why:
-            return why
+        for place in [p for p in places if p] or [cwd]:
+            why = classify(name_of(seg[0]), seg[1:], place, depth)
+            if why:
+                return why
     return None
 
 
-def protected_push(push, where):
-    from guard_push import destinations
-    _, pushes = destinations(push, where)
+def protected_push(push, where, switched=None):
+    _, pushes = destinations(push, where, switched and switched[0])
     keep = protected(where)
     if push["mirror"] or push["all"]:
         return "git push --all or --mirror, which updates protected branches (push to a protected branch)"
-    hit = next((dst for _, dst in pushes if dst in keep), None)
+    hit = next((dst for _, dst in pushes if dst in keep or "*" in dst or unknown(dst)), None)
     return f"git push to {hit} (push to a protected branch)" if hit else None
 
 

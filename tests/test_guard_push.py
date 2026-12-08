@@ -3,6 +3,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 from tests.hooks_home import run_gate
 
@@ -270,6 +271,7 @@ class PushGuard(unittest.TestCase):
         self.assertIn("force push to main", err)
 
     def write(self, name, text):
+        os.makedirs(os.path.dirname(os.path.join(self.repo, name)), exist_ok=True)
         with open(os.path.join(self.repo, name), "w") as f:
             f.write(text)
 
@@ -348,7 +350,7 @@ class PushGuard(unittest.TestCase):
     def test_unparsed_git_commands_blocked(self):
         """A ' in a comment or heredoc breaks the parser; a git add, commit or push it hides is stopped."""
         self.write("config.py", f"KEY = '{FAKE_AWS}'\n")
-        for c in ["git add . && git commit -F - <<EOF\nfix: don't break\nEOF", "echo ok; git commit -m $'it\\'s'"]:
+        for c in ["git add . && git commit -F - <<EOF\ndon't git push\nEOF", "echo ok; git commit -m 'open"]:
             with self.subTest(command=c):
                 code, err = self.run_guard(c)
                 self.assertEqual(code, 2)
@@ -464,6 +466,215 @@ class PushGuard(unittest.TestCase):
                   "tee notes.md <<'EOF'\nit's git push day\nEOF"]:
             with self.subTest(command=c):
                 self.assertEqual(self.run_guard(c)[0], 2)
+
+    def test_git_add_scanned_when_bash_supplies_the_paths(self):
+        self.commit("src/a.py", "x = 1\n")
+        self.write("src/a.py", f"KEY = '{FAKE_AWS}'\n")
+        self.write("src/n.py", "y = 1\n")
+        tail = " && git commit -m x && git push -u origin HEAD:topic"
+        for c in ["git add $(git diff --name-only)", "git add `git ls-files -m`", "git diff --name-only | xargs git add",
+                  "find src -name '*.py' -exec git add {} +", "git stage src/a.py", "git add src/{a,n}.py",
+                  "make && git add dist/* src/n.py", "git ls-files -m | git add --pathspec-from-file=-"]:
+            with self.subTest(command=c):
+                code, err = self.run_guard(c + tail)
+                self.assertEqual(code, 2, err)
+                self.assertIn("AWS", err)
+
+    def test_path_after_a_heredoc_message_is_scanned(self):
+        self.commit("a.py", "x = 1\n")
+        self.write("a.py", f"KEY = '{FAKE_AWS}'\n")
+        msg = "git commit -m \"$(cat <<'EOF'\nFix it\nEOF\n)\""
+        self.assertIn("AWS", self.run_guard(msg + " a.py")[1])
+        self.assertIn("AWS", self.run_guard("git commit -m x $(git diff --name-only)")[1])
+        self.assertEqual(self.run_guard(msg)[0], 0)
+
+    def test_gh_repo_create_push_is_scanned(self):
+        self.commit("app.py", "x = 1\n")
+        self.assertEqual(self.run_guard("gh repo create x --public --source=. --push")[0], 0)
+        self.commit("config.py", f"KEY = '{FAKE_AWS}'\n")
+        self.git("push", "-q", "origin", "main")  # on origin already, but a new remote has nothing
+        for c in ["gh repo create x --public --source=. --push", f"gh repo create x -s {self.repo} --push"]:
+            with self.subTest(command=c):
+                self.assertIn("AWS", self.run_guard(c)[1])
+        self.assertEqual(self.run_guard("gh repo create x --source \"$D\" --push")[0], 2)
+        self.assertEqual(self.run_guard("gh repo create x --private")[0], 0)
+
+    def test_repo_named_another_way_is_unclear(self):
+        force = "push --force origin main"
+        for c, cwd in [(f"gh repo clone a/b && cd b && git {force}", self.tmp.name), (f"git --git-dir={self.repo}/.git {force}", self.tmp.name),
+                       (f"GIT_DIR={self.repo}/.git git {force}", self.tmp.name), (f"git worktree add ../wt x && git -C ../wt {force}", None)]:
+            with self.subTest(command=c):
+                self.assertEqual(self.run_guard(c, cwd=cwd)[0], 2)
+
+    def test_push_words_read_as_git_reads_them(self):
+        for c in ["git push -f origin @", "B=main; git push --force origin HEAD:$B", "git push -f origin HEAD:heads/main",
+                  "git push --force origin $(echo main)", "git push -o ci.skip -f origin main",
+                  "git push -f origin $(git branch --show-current)"]:
+            with self.subTest(command=c):
+                self.assertIn("a force push to", self.run_guard(c)[1])
+        self.commit("a.py", "x = 1\n")
+        for c in ["git push origin $(git branch --show-current)", "git push -o ci.skip origin", "git tag v1 && git push origin v1"]:
+            with self.subTest(command=c):
+                code, err = self.run_guard(c)
+                self.assertEqual(code, 0, err)
+        self.git("remote", "set-head", "origin", "main")
+        self.commit("config.py", f"KEY = '{FAKE_AWS}'\n")
+        self.assertIn("AWS", self.run_guard("git push -o ci.skip origin")[1])
+
+    def test_what_the_line_merges_or_checks_out_is_scanned(self):
+        self.git("switch", "-qc", "feature")
+        self.commit("config.py", f"KEY = '{FAKE_AWS}'\n")
+        self.git("switch", "-q", "main")
+        for c in ["git checkout feature && git push -u origin HEAD", "git merge feature && git push", "git tag v1 feature; git push origin v1"]:
+            with self.subTest(command=c):
+                self.assertIn("AWS", self.run_guard(c)[1])
+
+    def test_one_byte_that_is_not_utf8_changes_nothing(self):
+        with open(os.path.join(self.repo, "old.csv"), "wb") as f:
+            f.write(b"caf\xe9\n")
+        self.git("add", "old.csv")
+        self.write("config.py", f"KEY = '{FAKE_AWS}'\n")
+        self.git("add", "config.py")
+        self.assertIn("AWS", self.run_guard("git commit -m x")[1])
+        self.git("commit", "-qm", "x")
+        self.assertIn("AWS", self.run_guard("git push origin main")[1])
+        self.assertIn("a force push to main", self.run_guard("git push --force origin main")[1])
+
+    def test_any_crash_in_the_scan_blocks(self):
+        sys.path.insert(0, os.path.join(ROOT, "hooks"))
+        import guard_push
+        with unittest.mock.patch.object(guard_push, "git", side_effect=ValueError("odd")):
+            self.assertIn("did not finish", guard_push.block("git push origin main", self.repo))
+
+    def test_git_add_scanned_whatever_its_options(self):
+        self.write(".env", "A=1\n")
+        for c in ["git add -A 2>/dev/null && git commit -m x && git push", "git add -A >/dev/null 2>&1", "git add -q .env", "git add --quiet .env",
+                  "git add -- .env", "git add -A -- .", "git add -fq .env", "git add -Av", "git add a.txt \\\n  .env",
+                  "for f in .env; do git add \"$f\"; done", "git add $FILES", "git add .env missing.txt"]:
+            with self.subTest(command=c):
+                code, err = self.run_guard(c)
+                self.assertEqual(code, 2, err)
+                self.assertIn(".env", err)
+        os.remove(os.path.join(self.repo, ".env"))
+        self.assertEqual(self.run_guard("echo A=1 > .env && git add .env")[0], 2)
+        self.assertEqual(self.run_guard("echo hi > new.txt && git add new.txt && git commit -m x")[0], 0)
+
+    def test_git_add_from_a_subfolder_is_scanned(self):
+        self.write("sub/k.py", f"KEY = '{FAKE_AWS}'\n")
+        sub = os.path.join(self.repo, "sub")
+        for c in ["git add k.py && git commit -m x && git push origin main", "git add .", "git add -A"]:
+            with self.subTest(command=c):
+                self.assertIn("AWS", self.run_guard(c, cwd=sub)[1])
+        self.assertIn("AWS", self.run_guard("cd sub && git add k.py")[1])
+        self.git("add", "sub/k.py")
+        self.git("commit", "-qm", "x")
+        self.write("sub/k.py", f"KEY = '{FAKE_AWS}'\nB = '{FAKE_ANTHROPIC}'\n")
+        self.assertIn("Anthropic", self.run_guard("git add k.py", cwd=sub)[1])
+
+    def test_git_add_that_git_refuses_is_unread(self):
+        self.write("a.txt", "x\n")
+        self.assertIn("did not finish", self.run_guard("git add --nonsense a.txt")[1])
+
+    def test_redirect_after_a_clean_push_allowed(self):
+        for c in ["git push origin main 2>&1 | tail -3", "git push origin main >/dev/null 2>&1", "git push 2>&1"]:
+            with self.subTest(command=c):
+                code, err = self.run_guard(c)
+                self.assertEqual(code, 0, err)
+
+    def test_a_cd_elsewhere_never_hides_a_push(self):
+        os.makedirs(os.path.join(self.repo, "d"))
+        force = "git push --force origin main"
+        for c in [f"(cd /tmp && ls); {force}", f"cd /tmp && ls && cd - && {force}", f"cd d && ls && cd .. && {force}",
+                  f"pushd /tmp; popd; {force}", f"cd /no/such/folder; {force}", f"cd /no/such/folder || {force}",
+                  f"false && cd /tmp; {force}", f"if false; then cd /tmp; fi; {force}", f"cd /tmp | cat; {force}",
+                  f"cd /tmp & {force}", f"x=$(cd /tmp); {force}", f"bash -c 'cd /tmp'; {force}", f"true || cd /tmp; {force}"]:
+            with self.subTest(command=c):
+                code, err = self.run_guard(c)
+                self.assertEqual(code, 2, err)
+                self.assertIn("a force push to main", err)
+
+    def test_push_from_a_folder_only_bash_knows_blocked(self):
+        for c in ['REPO=/x; cd "$REPO" && git push origin main', 'cd "$(mktemp -d)" && git commit -m x', "cd - && git push",
+                  'git -C "$REPO" push', "git init && git add -A && git commit -m x"]:
+            with self.subTest(command=c):
+                code, err = self.run_guard(c, cwd=self.tmp.name)
+                self.assertEqual(code, 2)
+                self.assertIn("could not read this git command", err)
+        self.assertEqual(self.run_guard('cd "$REPO" && git status')[0], 0)
+
+    def test_a_cd_that_runs_leaves_the_start_repo_alone(self):
+        other = os.path.join(self.tmp.name, "other")
+        subprocess.run(["git", "clone", "-q", self.remote, other], check=True, capture_output=True)
+        self.commit("config.py", f"KEY = '{FAKE_AWS}'\n")
+        for c in [f"cd {other} && git push origin main", f"cd {other}; git push", f"(cd {other} && git push)",
+                  f"git -C {other} push origin main", f"true && cd {other} && git push"]:
+            with self.subTest(command=c):
+                code, err = self.run_guard(c)
+                self.assertEqual(code, 0, err)
+
+    def test_wrapped_and_commented_pushes_blocked(self):
+        for c in ["git push \\\n  --force origin main", "git push --force \\\n  origin \\\n  main", "git '' push; git push '' -f origin main",
+                  "# don't git push yet\ngit push --force origin main\n# that's all",
+                  "cat > a <<'A'\ndon't\nA\ngit push --force origin main\ncat > b <<'B'\nit's\nB",
+                  "python3 - <<'A'\nx = \"don't\"\nA\ngit push --force origin main\npython3 - <<'B'\n# it's\nB",
+                  "# a comment \\\ngit push --force origin main",
+                  "git commit -m \"Fix\n\nCloses #12\"\ngit push --force origin main\ngh pr comment 12 --body \"Done\n\nSee #12\"",
+                  "git push $(echo origin) --force main", "cat <<EOF\n'$(git push --force origin main)'\nEOF"]:
+            with self.subTest(command=c):
+                code, err = self.run_guard(c)
+                self.assertEqual(code, 2, err)
+
+    def test_quotes_in_comments_and_heredocs_are_prose(self):
+        self.write("README.md", "hello again\n")
+        for c in ["# don't\ngit add README.md\n# that's all", "git commit -m $'it\\'s'",
+                  "cat > a <<'A'\ndon't\nA\ngit add README.md", "git commit -m 'x' # it's"]:
+            with self.subTest(command=c):
+                code, err = self.run_guard(c)
+                self.assertEqual(code, 0, err)
+
+    def test_checkout_before_a_push_moves_the_branch(self):
+        self.git("switch", "-qc", "feature")
+        self.assertIn("a force push to main", self.run_guard("git checkout main && git merge feature && git push --force")[1])
+        self.assertIn("a force push to main", self.run_guard("git switch main; git push -f origin HEAD")[1])
+        code, err = self.run_guard("git checkout -b new && git push -u origin new")
+        self.assertEqual(code, 0, err)
+        self.commit("config.py", f"KEY = '{FAKE_AWS}'\n")
+        self.assertIn("AWS", self.run_guard("git checkout -b new && git push -u origin new")[1])
+
+    def test_force_push_to_every_branch_blocked(self):
+        for c in ["git push --force --all origin", "git push -f origin 'refs/heads/*:refs/heads/*'"]:
+            with self.subTest(command=c):
+                self.assertIn("a force push to every branch", self.run_guard(c)[1])
+
+    def test_push_default_names_the_remote(self):
+        public = os.path.join(self.tmp.name, "public.git")
+        subprocess.run(["git", "init", "-q", "--bare", public], check=True)
+        self.git("remote", "add", "public", public)
+        self.commit("config.py", f"KEY = '{FAKE_AWS}'\n")
+        self.git("push", "-q", "-u", "origin", "main")
+        self.assertEqual(self.run_guard("git push")[0], 0)
+        self.git("config", "remote.pushDefault", "public")
+        self.assertIn("AWS", self.run_guard("git push")[1])
+        self.git("config", "--unset", "remote.pushDefault")
+        self.git("config", "branch.main.pushRemote", "public")
+        self.assertIn("AWS", self.run_guard("git push")[1])
+
+    def test_attributes_and_diff_settings_never_blank_the_scan(self):
+        self.write(".gitattributes", "dist/** -diff\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "attributes")
+        self.write("dist/a.js", f"k='{FAKE_AWS}'\n")
+        self.git("config", "diff.noprefix", "true")
+        self.git("config", "diff.external", "true")
+        self.write(".env", "A=1\n")
+        self.git("add", "-A")
+        _, err = self.run_guard("git commit -m x")
+        self.assertIn("AWS", err)
+        self.assertIn("would commit .env", err)
+        self.git("commit", "-qm", "x")
+        _, err = self.run_guard("git push origin main")
+        self.assertIn("AWS", err)
+        self.assertIn("adds .env", err)
 
     def test_ignores_everything_else(self):
         self.commit("config.py", f"KEY = '{FAKE_AWS}'\n")

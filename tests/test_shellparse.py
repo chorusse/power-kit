@@ -3,7 +3,19 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hooks"))
-from shellparse import SECRETS, expand_home, operands, quoted_substitutions, redact, segments  # noqa: E402
+from shellparse import SECRETS, expand_home, operands, past_double, past_single, redact, segments  # noqa: E402
+
+
+def quoted_substitutions(text):
+    found, i = [], 0
+    while i < len(text):
+        if text[i] == "'":
+            i = past_single(text, i)
+        elif text[i] == '"':
+            i = past_double(text, i + 1, found)
+        else:
+            i += 2 if text[i] == "\\" else 1
+    return found
 
 
 class Parse(unittest.TestCase):

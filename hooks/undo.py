@@ -81,13 +81,13 @@ def targets(command, cwd):
         p = m.group(1).strip("'\"")
         if p != "/dev/null":
             found.extend(expand(p, cwd))
-    try:
-        segs = segments(command)
-    except ValueError:
+    segs = []
+    for quoted in (True, False):
         try:
-            segs = segments(command, quoted=False)
+            segs = segments(command, quoted)
+            break
         except ValueError:
-            segs = []
+            pass
     for seg in segs:
         name, args = name_of(seg[0]), seg[1:]
         if name == "cd" and args:

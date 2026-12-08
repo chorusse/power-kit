@@ -1,22 +1,26 @@
-"""Shell command parsing shared by the kit's Bash hooks: split a command
-string into simple commands (unwrapping sh -c and eval, prefix words
-dropped), pick out operands, expand the home directory, and read the hook's
-Bash call from stdin."""
+"""Shell command parsing shared by the kit's Bash hooks: read a command string
+as bash does into simple commands (unwrapping sh -c and eval, prefix words
+dropped), follow the folder it is in, pick out operands, expand the home
+directory, and read the hook's Bash call from stdin."""
+import functools
 import json
 import os
 import re
-import shlex
 import sys
 
 # Prefix commands, each with the options that take a separate value.
-PREFIXES = {"sudo": {"-u", "-g", "-h", "-p", "-C", "-U", "-r", "-t", "-D"}, "doas": {"-u", "-C"},
-            "command": set(), "builtin": set(), "exec": {"-a"}, "nice": {"-n"}, "nohup": set(),
-            "time": {"-f", "-o"}, "env": {"-u", "-C", "-S"}, "busybox": set(),
-            "xargs": {"-I", "-n", "-P", "-L", "-s", "-d", "-a", "-E"}, "ionice": {"-c", "-n", "-p"},
-            "stdbuf": {"-i", "-o", "-e"}, "timeout": {"-s", "-k"}}
+PREFIXES = {"sudo": {"-u", "-g", "-h", "-p", "-C", "-U", "-r", "-t", "-D", "--user", "--group", "--host", "--prompt",
+                     "--chdir", "--close-from", "--other-user", "--role", "--type"}, "doas": {"-u", "-C"},
+            "command": set(), "builtin": set(), "exec": {"-a"}, "nice": {"-n", "--adjustment"}, "nohup": set(),
+            "time": {"-f", "-o", "--format", "--output"}, "env": {"-u", "-C", "-S", "--unset", "--chdir"}, "busybox": set(),
+            "xargs": {"-I", "-n", "-P", "-L", "-s", "-d", "-a", "-E", "--max-args", "--max-procs", "--delimiter", "--arg-file",
+                      "--max-chars"}, "ionice": {"-c", "-n", "-p", "--class", "--classdata"},
+            "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
+            "timeout": {"-s", "-k", "--signal", "--kill-after"}}
 TAKES_POSITIONAL = {"timeout"}  # timeout DURATION COMMAND
 RESERVED = {"if", "then", "elif", "else", "fi", "do", "done", "while", "until", "!", "{", "}",
-            "case", "esac", "time"}
+            "case", "esac"}
+COMPOUND = RESERVED - {"!"} | {"for", "select", "function"}  # a cd inside one may or may not run
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
 SECRET_FILES = re.compile(r"(^|/)(\.env(\.(?!example$|sample$|template$)[^/]*)?|id_rsa|id_ed25519|[^/]*\.pem"
                           r"|[^/]*\.p12|credentials\.json)$")
@@ -65,11 +69,11 @@ def redact(text):
     for pat in NAMED[1:]:
         text = pat.sub(lambda m: m.group(1) + "[redacted]", text)
     return text
-PUNCT = ";&|()\n"
 
 
 def name_of(word):
-    return os.path.basename(word.lstrip("\\"))
+    """The command a word runs; one bash works out itself comes back whole."""
+    return word if word.startswith(("$(", "`")) else os.path.basename(word.lstrip("\\"))
 
 
 ACTIVE = None  # the pieces the gate runs; None outside the gate means all of them
@@ -90,6 +94,8 @@ def bash_call():
 
 
 SEPARATORS = ";&|()\n"
+WORD_STARTS = " \t" + SEPARATORS
+HEREDOC = re.compile(r"<<-?\s*(?:'(\w+)'|\"(\w+)\"|\\(\w+)|(\w+))")
 # A git commit, tag or note reading its message from a heredoc (-F - or --file -). Git never runs a
 # message, so with a quoted delimiter (no expansion) the body is data and not judged at all. Only on
 # the input's first line, bare git (no global options, which can make git run things), and after
@@ -99,12 +105,6 @@ MESSAGE_DOC = re.compile(r"\s*git\s+(?:commit|tag|notes\s+(?:add|append))"
                          r"(?:\s+[\w./=-]+)*?\s+(?:-F\s*-|--file(?:=|\s+)-)(?:\s+[\w./=-]+)*"
                          r"\s*<<-?\s*(?:'\w+'|\"\w+\")\s*")
 SAFE_BEFORE = re.compile(r"(?:\s*(?:cd|git\s+add)(?:\s+[\w./~-]+)*\s*&&)*")
-
-# The only heredoc owner whose body is data: cat or tee with plain words, at most one plain
-# redirect to a file, and nothing after the delimiter but another plain file redirect.
-PLAIN_DOC = re.compile(r"\s*(?:cat|tee)(?:\s+-[\w-]+)*(?:\s+[\w./-]+)*\s*(?:>>?\s*[\w./-]+\s*)?"
-                       r"<<-?\s*(?:'\w+'|\"\w+\"|\w+)(?:\s*>>?\s*[\w./-]+)?\s*")
-
 
 def path_is_absolute():
     """git resolves through PATH; a relative or empty entry could make a `cd` pick up ./git."""
@@ -116,145 +116,39 @@ def normalise(text):
     return re.sub(r"[\"'\\]", "", text)
 
 
-def scan_line(line):
-    """Read one line as bash does for quotes: (the line cut at an unquoted
-    comment, its unquoted heredocs as (quoted delimiter?, delimiter, where
-    the command holding it starts))."""
-    docs, q, i, cmd_start = [], None, 0, 0
-    while i < len(line):
-        c = line[i]
-        if q == "'":
-            q = None if c == "'" else q
-        elif q in ('"', "$'"):
-            if c == "\\":
-                i += 1
-            elif c == q[-1]:
-                q = None
-        elif c == "\\":
-            i += 1
-        elif c == "'" or c == '"':
-            q = "$'" if c == "'" and i and line[i - 1] == "$" else c
-        elif c == "#" and (i == 0 or line[i - 1] in " \t" + SEPARATORS):
-            return line[:i].rstrip(), docs
-        elif c in SEPARATORS:
-            cmd_start = i + 1
-        elif line.startswith("<<", i) and not line.startswith("<<<", i):
-            m = re.match(r"<<-?\s*(?:'(\w+)'|\"(\w+)\"|\\(\w+)|(\w+))", line[i:])
-            if m:
-                docs.append((m.group(4) is None, next(g for g in m.groups() if g), cmd_start))
-                i += m.end() - 1
-        i += 1
-    if q:  # an open quote: the line cannot be read here, so nothing on it is stripped
-        return line, [(True, "", 0)]
-    return line, docs
+def expands(text):
+    """Text holding a command substitution."""
+    return "$(" in text or "`" in text
 
 
-def strip_prose(command):
-    """The command without what bash never runs, which is where a stray ' that
-    breaks shlex usually sits: # comments, and the body of a heredoc whose
-    command is a plain cat or tee (PLAIN_DOC), at the start of the line or of
-    a $( or after ; or &&, with a quoted delimiter or a body holding no $( or
-    backtick to expand. A quoted-delimiter heredoc that git reads as a commit,
-    tag or note message (MESSAGE_DOC, first line only, after nothing but
-    SAFE_BEFORE steps) is dropped outright and never judged: git cannot run
-    it, and commit messages name git words all the time. A
-    cat or tee body stays judged, since the file it writes may be run next.
-    Every other heredoc body is kept as it stands, and so is any line with
-    an open quote and any continued line.
-    Returns (what is left, what was removed): a guard that finds a watched
-    word in the removed text must judge the whole command instead, so a
-    misreading here costs a block, never a bypass."""
-    lines, out, gone, i = command.split("\n"), [], [], 0
-    if any(re.search(r"(?<!\\)(\\\\)*\\$", line) for line in lines):
-        return command, ""  # a continued line: bash joins it before reading heredocs
-    while i < len(lines):
-        code, docs = scan_line(lines[i])
-        out.append(code)
-        gone.append(lines[i][len(code):])
-        i += 1
-        for quoted, end, start in docs:
-            body = []
-            while i < len(lines) and lines[i].strip() != end:
-                body.append(lines[i])
-                i += 1
-            closer = lines[i:i + 1]
-            i += len(closer)
-            before = code[:start].rstrip()
-            at_start = before == "" or before.endswith(("$(", ";", "&&"))
-            plain = bool(PLAIN_DOC.fullmatch(code[start:])) and at_start
-            message = (len(out) == 1 and bool(SAFE_BEFORE.fullmatch(code[:start]))
-                       and bool(MESSAGE_DOC.fullmatch(code[start:])) and path_is_absolute())
-            inert = quoted or not any("$(" in b or "`" in b for b in body)
-            single = closer and len(docs) == 1 and end
-            if single and message:
-                pass  # a commit message: data, kept out of both what is checked and what is judged
-            elif single and plain and inert:
-                gone += body
-            else:
-                out += body
-            out += closer
-    return "\n".join(out), "\n".join(gone)
+def unknown(word):
+    """A word bash works out only when it runs."""
+    return "$" in word or "`" in word
 
 
-def read_command(command, watched):
-    """(segments, the text they came from), or None when the line cannot be read.
-    What strip_prose drops comes out before tokenising, so a commit message is
-    data whether or not shlex could read the whole line; if the dropped prose
-    trips watched (a test on normalised text) the whole line is read instead,
-    and None leaves the guard to judge it whole: a misreading costs a block,
-    never a bypass."""
-    prose, gone = strip_prose(command)
-    texts = [prose, command] if prose != command and not watched(normalise(gone)) else [command]
-    for text in texts:
-        try:
-            return segments(text), text
-        except ValueError:  # bash and shlex disagree, often over a ' in a comment or heredoc
-            pass
-    return None
-
-
-def read_past_message(command):
-    """read_command for a guard that trusts strip_prose only with commit messages: if any comment
-    or cat/tee body came out too, the whole line is read."""
-    return read_command(command, lambda gone: bool(gone.strip()))
-
-
-# What segments() writes for $( and for a backtick: the ( splits an unquoted one into its own command,
-# and the $ stays in the words so a guard sees an operand it cannot read.
-SUB, TICK = " $ ( ", "\t$ ( "
 # "$(cat <<'EOF' ... EOF)" whole: how Claude passes a message or a body, so the text is data.
 CAT_DOC = re.compile(r"\s*cat\s*<<-?\s*(['\"]?)(\w+)\1[ \t]*\n(?:(?![ \t]*\2[ \t]*\n).*\n)*[ \t]*\2\s*")
 
 
-def unmarked(word):
-    """A word of segments() with its substitutions spelled as bash spells them."""
-    return word.replace(SUB, "$(").replace(TICK, "`")
+def past(text, i, close, escapes=True):
+    """The index after the close that ends a body starting at i."""
+    while i < len(text) and text[i] != close:
+        i += 2 if escapes and text[i] == "\\" else 1
+    if i >= len(text):
+        raise ValueError("open " + close)
+    return i + 1
 
 
 def past_single(text, i):
     """The index after the '...' or $'...' that opens at i."""
-    ansi = i > 0 and text[i - 1] == "$"
-    i += 1
-    while i < len(text) and text[i] != "'":
-        i += 2 if ansi and text[i] == "\\" else 1
-    if i >= len(text):
-        raise ValueError("open quote")
-    return i + 1
+    return past(text, i + 1, "'", escapes=i > 0 and text[i - 1] == "$")
 
 
-def past_tick(text, i):
-    """The index after the backtick that closes a substitution whose body starts at i."""
-    while i < len(text) and text[i] != "`":
-        i += 2 if text[i] == "\\" else 1
-    if i >= len(text):
-        raise ValueError("open backtick")
-    return i + 1
-
-
-def past_double(text, i, found):
-    """The index after the " that closes a string whose body starts at i. The body of each
-    substitution in it goes into found."""
-    while i < len(text) and text[i] != '"':
+def past_double(text, i, found, close='"', spans=None):
+    """The index after the " that closes a string whose body starts at i, or the end of an
+    unquoted heredoc's body (close None). The body of each substitution in it goes into found,
+    and where each one stands into spans."""
+    while i < len(text) and text[i] != close:
         start = i
         if text[i] == "\\":
             i += 2
@@ -262,12 +156,44 @@ def past_double(text, i, found):
             i = past_paren(text, i + 2)
             found.append(text[start + 2:i - 1])
         elif text[i] == "`":
-            i = past_tick(text, i + 1)
-            found.append(re.sub(r"\\([`\\$\"])", r"\1", text[start + 1:i - 1]))
+            i = past(text, i + 1, "`")
+            found.append(tick_body(text[start:i]))
+        else:
+            i += 1
+            continue
+        if spans is not None and text[start] != "\\":
+            spans.append((start, i))
+    if close and i >= len(text):
+        raise ValueError("open quote")
+    return i + 1
+
+
+def tick_body(text):
+    return re.sub(r"\\([`\\$\"])", r"\1", text[1:-1])
+
+
+def past_brace(text, i, found):
+    """The index after the } that closes a ${ whose body starts at i; its substitutions go into found."""
+    while i < len(text) and text[i] != "}":
+        start = i
+        if text[i] == "\\":
+            i += 2
+        elif text[i] == "'":
+            i = past_single(text, i)
+        elif text[i] == '"':
+            i = past_double(text, i + 1, found)
+        elif text.startswith("${", i):
+            i = past_brace(text, i + 2, found)
+        elif text.startswith("$(", i):
+            i = past_paren(text, i + 2)
+            found.append(text[start + 2:i - 1])
+        elif text[i] == "`":
+            i = past(text, i + 1, "`")
+            found.append(tick_body(text[start:i]))
         else:
             i += 1
     if i >= len(text):
-        raise ValueError("open quote")
+        raise ValueError("open ${")
     return i + 1
 
 
@@ -277,7 +203,6 @@ def past_paren(text, i):
     depth, docs = 1, []
     while i < len(text):
         c = text[i]
-        fresh = text[i - 1] in " \t" + SEPARATORS
         if c == "\\":
             i += 2
         elif c == "'":
@@ -285,17 +210,17 @@ def past_paren(text, i):
         elif c == '"':
             i = past_double(text, i + 1, [])
         elif c == "`":
-            i = past_tick(text, i + 1)
-        elif c == "#" and fresh:
+            i = past(text, i + 1, "`")
+        elif c == "#" and text[i - 1] in WORD_STARTS:
             i = text.find("\n", i)
             if i < 0:
                 break
-        elif fresh and re.match(r"case\b", text[i:i + 5]):
+        elif c == "c" and text[i - 1] in WORD_STARTS and re.match(r"case\b", text[i:i + 5]):
             break  # a case pattern's ) closes nothing: unreadable
         elif text.startswith("<<<", i):
             i += 3
         elif text.startswith("<<", i):
-            m = re.match(r"<<-?\s*(?:'(\w+)'|\"(\w+)\"|\\?(\w+))", text[i:])
+            m = HEREDOC.match(text[i:])
             if not m:
                 break
             docs.append(next(g for g in m.groups() if g))
@@ -315,61 +240,366 @@ def past_paren(text, i):
     raise ValueError("a substitution that cannot be read")
 
 
-def quoted_substitutions(text):
-    """The bodies of the $(...) and backticks inside text's double-quoted strings. Bash runs
-    them, but shlex gives the whole string back as one word."""
-    found, i = [], 0
-    if "$(" not in text and "`" not in text:
-        return found
-    while i < len(text):
-        if text[i] == "\\":
-            i += 2
-        elif text[i] == "'":
-            i = past_single(text, i)
-        elif text[i] == '"':
-            i = past_double(text, i + 1, found)
-        else:
-            i += 1
-    return found
-
-
 def is_cat_doc(body):
     m = CAT_DOC.fullmatch(body)
-    return bool(m) and (m.group(1) != "" or not ("$(" in body or "`" in body))
+    return bool(m) and (m.group(1) != "" or not expands(body))
+
+
+MAX_BRACES = 256
+HIDE, SHOW = str.maketrans("{},", "\ue000\ue001\ue002"), str.maketrans("\ue000\ue001\ue002", "{},")
+
+
+def braces(word):
+    """The words bash makes of an unquoted {a,b} or {1..3}; quoted braces come in hidden (HIDE)."""
+    for i, c in enumerate(word):
+        if c != "{":
+            continue
+        depth, cuts = 0, [i]
+        for j in range(i, len(word)):
+            depth += (word[j] == "{") - (word[j] == "}")
+            if depth == 1 and word[j] == ",":
+                cuts.append(j)
+            if depth == 0:
+                break
+        else:
+            continue
+        inner = word[i + 1:j]
+        span = re.fullmatch(r"(-?\d+)\.\.(-?\d+)(?:\.\.-?\d+)?|([A-Za-z])\.\.([A-Za-z])", inner)
+        if len(cuts) > 1:
+            parts = [word[a + 1:b] for a, b in zip(cuts, cuts[1:] + [j])]
+        elif span:
+            a, b = (int(span[1]), int(span[2])) if span[1] else (ord(span[3]), ord(span[4]))
+            if abs(a - b) > MAX_BRACES:
+                raise ValueError("too many words in braces")
+            parts = [str(n) if span[1] else chr(n) for n in range(min(a, b), max(a, b) + 1)]
+        else:
+            continue
+        out = [word[:i] + head + tail for part in parts for head in braces(part) for tail in braces(word[j + 1:])]
+        if len(out) > MAX_BRACES:
+            raise ValueError("too many words in braces")
+        return out
+    return [word]
+
+
+class Word(str):
+    """One word as bash would pass it, substitutions left as written and listed in subs."""
+    subs = ()
+
+
+class Seg(list):
+    """The words of one simple command, prefixes dropped, with what stood around it: the prefix words,
+    the operators before and after it, its redirects as (operator, target), the subshell it runs in,
+    and whether a compound command opened on it."""
+    prefix = redirects = scope = ()
+    op = end = ""
+    loose = False
+
+
+class Reading:
+    """A command as bash reads it: segs, the heredoc bodies that could not be read as commands
+    (unread), and the text without a commit message."""
+
+    def __init__(self, text):
+        self.segs, self.unread, self.text = [], [], text
+
+
+MAX_DEPTH = 40
+PLAIN = re.compile(r"[^\\\s'\"`$#&|;()<>]+")
+OPERATOR = re.compile(r"&&|\|\||\|&|;;&|;;|;&|[;&|()\n]")
+REDIRECT = re.compile(r"&>>?|<<<|<<-|<<|<>|<&|<|>>|>&|>\||>")
+ARITHMETIC = re.compile(r"\$\(\((?:[^()`;\n]|(?<!\$)\([^()`;\n]*\))*\)\)|\$\[[^]`(]*\]")
+
+
+class Lexer:
+    """Reads one text. quoted False leaves substitutions in double quotes alone; comments False reads # as
+    an ordinary character; nested False stops at this text's own quoting."""
+
+    def __init__(self, text, quoted=True, comments=True, nested=True, depth=0):
+        if depth > MAX_DEPTH:  # a crashed guard is no answer, so too deep to read is unreadable
+            raise ValueError("nested too deep")
+        self.text, self.quoted, self.comments, self.nested, self.depth = text, quoted, comments, nested, depth
+        self.out = Reading(text)
+        self.scope, self.ids = (), 0
+        self.op, self.start, self.docs = "", 0, []
+        self.word, self.redirect = None, None
+        self.fresh()
+
+    def fresh(self):
+        self.words, self.redirects, self.bodies = [], [], []
+
+    def add(self, chars, sub=None, quoted=True):
+        if self.word is None:
+            self.word, self.subs, self.bare = [], [], True
+        self.word.append(chars.translate(HIDE) if quoted else chars)
+        self.bare = self.bare and not quoted
+        if sub:
+            self.subs.append(sub)
+
+    def end_word(self):
+        if self.word is None:
+            return
+        made, self.word = "".join(self.word), None
+        word = Word(made.translate(SHOW))
+        word.subs = tuple(self.subs)
+        if self.redirect in ("<<", "<<-"):
+            self.docs.append((str(word), self.redirect == "<<-", not self.bare, self.start))
+        elif self.redirect:
+            self.redirects.append((self.redirect, word))
+        elif "{" in made:
+            for each in braces(made):
+                word = Word(each.translate(SHOW))
+                word.subs = tuple(self.subs)
+                self.words.append(word)
+        else:
+            self.words.append(word)
+        self.redirect = None
+
+    def child(self, text, inside=True):
+        """The commands of a text this one runs, in a subshell of their own unless inside is False."""
+        if not self.nested:
+            return
+        scope = self.scope + (self.new_id(),) if inside else self.scope
+        got = Lexer(text, self.quoted, depth=self.depth + 1).read()
+        for seg in got.segs:
+            seg.scope = scope + seg.scope
+        self.out.segs += got.segs
+        self.out.unread += got.unread
+
+    def new_id(self):
+        self.ids += 1
+        return self.ids
+
+    def end_command(self, operator):
+        self.end_word()
+        if self.redirect:
+            raise ValueError("a redirect to nowhere")
+        words, redirects, bodies = self.words, self.redirects, self.bodies
+        self.fresh()
+        if words or redirects:
+            rest = strip_prefixes(words)
+            if not rest and any(">" in op for op, _ in redirects):
+                rest = [Word(":")]  # `> file` alone empties it
+            if rest:
+                seg = Seg(rest)
+                seg.prefix, seg.redirects, seg.scope = tuple(words[:len(words) - len(rest)]), redirects, self.scope
+                seg.op, seg.end = self.op, operator
+                seg.loose = bool(words) and words[0] in COMPOUND
+                self.out.segs.append(seg)
+                self.unwrap(seg)
+            elif words and words[0] in COMPOUND:
+                self.out.segs.append(self.marker())
+            for body in bodies:
+                self.child(body)
+        if operator != "\n" or words or redirects:  # a newline after && or | carries on
+            self.op = operator
+
+    def marker(self):
+        seg = Seg([Word(":")])
+        seg.scope, seg.op, seg.loose = self.scope, self.op, True
+        return seg
+
+    def unwrap(self, seg):
+        name = name_of(seg[0])
+        flag = next((i for i, a in enumerate(seg[1:], 1) if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a)), None)
+        if name in SHELLS:
+            if flag is not None and flag + 1 < len(seg):
+                self.child(seg[flag + 1])
+            for op, target in seg.redirects:
+                if op == "<<<":
+                    self.child(target)
+        elif name == "eval":
+            self.child(" ".join(seg[1:]), inside=False)
+        elif name == "find":
+            for i, a in enumerate(seg):
+                if a in ("-exec", "-execdir", "-ok", "-okdir"):
+                    end = next((j for j in range(i, len(seg)) if seg[j] in (";", "+")), len(seg))
+                    words = strip_prefixes(seg[i + 1:end])
+                    if words:
+                        run = Seg(words)
+                        run.prefix, run.scope = (Word("xargs"),), seg.scope
+                        self.out.segs.append(run)
+                        self.unwrap(run)
+
+    def substitution(self, i, j, body):
+        self.add(self.text[i:j], sub=self.text[i:j])
+        self.bodies.append(body)
+        return j
+
+    def double(self, i):
+        """Past the double-quoted string that opens at i."""
+        text, found, spans = self.text, [], []
+        j = past_double(text, i + 1, found, spans=spans) if self.quoted else past(text, i + 1, '"')
+        self.add("")
+        at = i + 1
+        for a, b in spans + [(j - 1, j - 1)]:
+            self.add(re.sub(r"\\(\n|[$`\"\\])", lambda m: m.group(1).strip("\n"), text[at:a]))
+            if b > a:
+                self.add(text[a:b], sub=text[a:b])
+            at = b
+        self.bodies += [b for b in found if not is_cat_doc(b)]
+        return j
+
+    def read(self):
+        text, i = self.text, 0
+        while i < len(text):
+            c = text[i]
+            run = PLAIN.match(text, i)
+            if run:
+                self.add(run.group(), quoted=False)
+                i = run.end()
+            elif c == "\\":
+                if i + 1 >= len(text):
+                    raise ValueError("a trailing backslash")
+                if text[i + 1] != "\n":  # backslash-newline joins two lines
+                    self.add(text[i + 1])
+                i += 2
+            elif c == "'":
+                j = past_single(text, i)
+                if text[i - 1:i] == "$" and self.word and self.word[-1] == "$":
+                    self.word.pop()
+                    self.add(re.sub(r"\\(.)", r"\1", text[i + 1:j - 1]))
+                else:
+                    self.add(text[i + 1:j - 1])
+                i = j
+            elif c == '"':
+                i = self.double(i)
+            elif c == "`":
+                j = past(text, i + 1, "`")
+                i = self.substitution(i, j, tick_body(text[i:j]))
+            elif c == "$":
+                i = self.dollar(i)
+            elif c in "<>" and text.startswith("(", i + 1):
+                j = past_paren(text, i + 2)
+                i = self.substitution(i, j, text[i + 2:j - 1])
+            elif c in "<>" or text.startswith("&>", i):
+                if self.word is not None and self.bare and "".join(self.word).isdigit() and c != "&":
+                    self.word = None  # the file descriptor in 2>file
+                self.end_word()
+                if self.redirect:
+                    raise ValueError("a redirect to nowhere")
+                self.redirect = REDIRECT.match(text, i).group()
+                i += len(self.redirect)
+            elif c == "#":
+                if self.comments and self.word is None:
+                    end = text.find("\n", i)
+                    i = len(text) if end < 0 else end
+                else:
+                    self.add(c, quoted=False)
+                    i += 1
+            elif c in SEPARATORS:
+                i = self.operator(i)
+            else:
+                self.end_word()
+                i += 1
+        self.end_command("")
+        return self.out
+
+    def dollar(self, i):
+        text, found = self.text, []
+        sum_ = ARITHMETIC.match(text, i)
+        if sum_:
+            self.add(sum_.group())
+            return sum_.end()
+        if text.startswith("$(", i):
+            j = past_paren(text, i + 2)
+            return self.substitution(i, j, text[i + 2:j - 1])
+        if text.startswith("${", i):
+            j = past_brace(text, i + 2, found)
+            self.add(text[i:j])
+            self.bodies += found
+            return j
+        self.add("$", quoted=False)
+        return i + 1
+
+    def operator(self, i):
+        op = OPERATOR.match(self.text, i).group()
+        self.end_command(op)
+        if op == "(":
+            self.scope += (self.new_id(),)
+        elif op == ")":
+            self.scope = self.scope[:-1]
+        i += len(op)
+        if op == "\n" and self.docs:
+            i = self.read_docs(i)
+        self.start = i
+        return i
+
+    def read_docs(self, i):
+        """Past the bodies of the heredocs the line before i opened. Each is read as commands on its own,
+        since a shell may run it now or a script it writes later, so quotes in it never reach past it."""
+        docs, self.docs, line = self.docs, [], self.text[:i - 1]
+        for end, dash, quoted, start in docs:
+            body_at, at, closed = i, i, False
+            while at < len(self.text) and not closed:
+                eol = self.text.find("\n", at)
+                eol = len(self.text) if eol < 0 else eol
+                row = self.text[at:eol]
+                closed = (row.lstrip("\t") if dash else row) == end
+                body_end, at = (at if closed else eol), min(eol + 1, len(self.text))
+            i = at
+            if at == body_at or not self.nested:
+                continue
+            body = self.text[body_at:body_end]
+            # a commit message: git never runs it, so it is data
+            if (closed and len(docs) == 1 and self.depth == 0 and "\n" not in line
+                    and SAFE_BEFORE.fullmatch(line[:start]) and MESSAGE_DOC.fullmatch(line[start:])
+                    and path_is_absolute()):
+                self.out.text = self.out.text.replace(body, "", 1)
+                continue
+            try:
+                Lexer(body, comments=False, nested=False).read()
+            except ValueError:
+                self.out.unread.append(body)
+            try:
+                self.child(body)
+            except ValueError:
+                self.out.unread.append(body)
+            if not quoted:
+                try:
+                    found = []
+                    past_double(body, 0, found, close=None)
+                    for sub in found:
+                        self.child(sub)
+                except ValueError:
+                    self.out.unread.append(body)
+        return i
+
+
+@functools.lru_cache(maxsize=8)
+def read_shell(command, quoted=True):
+    """The Reading of a command; ValueError when its quoting cannot be read."""
+    try:
+        return Lexer(command, quoted).read()
+    except RecursionError:  # a crashed guard is no answer, so too deep to read must be unreadable instead
+        raise ValueError("nested too deep") from None
 
 
 def segments(command, quoted=True):
-    """Simple commands as word lists, prefixes stripped, sh -c and eval
-    bodies appended after the command that carries them, then (unless quoted
-    is False) the substitutions inside double quotes."""
-    lex = shlex.shlex(command.replace("$(", SUB).replace("`", TICK),
-                      posix=True, punctuation_chars=PUNCT)
-    lex.whitespace = " \t\r"
-    lex.whitespace_split = True
-    lex.commenters = ""
-    words, out = [], []
-    for tok in list(lex) + [";"]:
-        if set(tok) <= set(PUNCT):
-            seg = strip_prefixes(words)
-            if seg and seg != ["$"]:
-                out.append(seg)
-            words = []
-        else:
-            words.append(tok)
+    """Simple commands as word lists, prefixes stripped. After each come the commands it carries: a sh -c
+    or eval body, its substitutions (those in double quotes unless quoted is False), its heredocs."""
+    return read_shell(command, quoted).segs
+
+
+def read_command(command, watched):
+    """The Reading of a command, or None when the line cannot be read, or when a heredoc in it cannot
+    and trips watched (a test on normalised text): the guard then judges the line whole, so a
+    misreading costs a block, never a bypass."""
     try:
-        for seg in list(out):
-            name = name_of(seg[0])
-            flag = next((i for i, a in enumerate(seg[1:], 1) if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a)), None)
-            if name in SHELLS and flag is not None:
-                if flag + 1 < len(seg):
-                    out.extend(segments(unmarked(seg[flag + 1]), quoted))
-            elif name == "eval":
-                out.extend(segments(unmarked(" ".join(seg[1:])), quoted))
-        for body in quoted_substitutions(command) if quoted else []:
-            if not is_cat_doc(body):
-                out.extend(segments(body))
-    except RecursionError:  # a crashed guard is skipped, so too deep to read must be unreadable instead
-        raise ValueError("nested too deep") from None
+        got = read_shell(command)
+    except ValueError:
+        return None
+    return None if any(watched(normalise(body)) for body in got.unread) else got
+
+
+def without_substitutions(words):
+    """Words with their substitutions taken out; a word that was nothing else goes too."""
+    out = []
+    for w in words:
+        left = w
+        for sub in getattr(w, "subs", ()):
+            left = left.replace(sub, "", 1)
+        if left or not getattr(w, "subs", ()):
+            out.append(left)
     return out
 
 
@@ -408,8 +638,62 @@ def glob_root(path):
 
 def follow_cd(cwd, args):
     """The folder after `cd args`, from cwd; cwd when the words do not say where."""
-    dest = os.path.expandvars(expand_home(args[0], os.path.expanduser("~")))
-    return cwd if "$" in dest else os.path.normpath(os.path.join(cwd, dest))
+    return (args and resolve_dir(args[0], cwd)) or cwd
+
+
+TOPLEVEL = re.compile(r"(?:\$\(|`)\s*git\s+rev-parse\s+--show-toplevel\s*(?:\)|`)")
+
+
+def resolve_dir(word, cwd):
+    """The folder a word names from cwd (None when cwd is not known), or None when only bash can say."""
+    if TOPLEVEL.fullmatch(word):
+        top = cwd
+        while top and not os.path.exists(os.path.join(top, ".git")):
+            top = os.path.dirname(top) if top != "/" else None
+        return top or cwd
+    dest = os.path.expandvars(expand_home(word, os.path.expanduser("~")))
+    if unknown(dest) or (cwd is None and not os.path.isabs(dest)):
+        return None
+    return os.path.normpath(os.path.join(cwd or "/", dest))
+
+
+MAX_PLACES = 64
+
+
+def follow(segs, cwd):
+    """(seg, the folders it may run in) for each command but the cds. A folder of None is one only bash
+    knows. A subshell's cd stays in it; a cd that may not run or may fail leaves both folders possible."""
+    loose = any(seg.loose for seg in segs)
+    at, seen, later = {(): [cwd]}, {(): [cwd]}, {}
+    for seg in segs:
+        s = seg.scope
+        if s not in at:
+            parent = next(s[:n] for n in range(len(s) - 1, -1, -1) if s[:n] in at)
+            at[s], seen[s] = list(at[parent]), list(seen[parent])
+        chained = seg.op in ("&&", "||", "|", "|&")
+        if s in later and not chained:
+            at[s] = later.pop(s)
+        name = name_of(seg[0])
+        if name not in ("cd", "pushd", "popd"):
+            yield seg, at[s]
+            continue
+        dest = operands(seg[1:])
+        if name == "popd" or dest[:1] == ["-"] or (name == "pushd" and not dest):
+            new = seen[s] if len(seen[s]) > 1 else [None]
+        else:
+            new = [resolve_dir(dest[0] if dest else "~", p) for p in at[s]]
+        new = list(dict.fromkeys(new))
+        both = list(dict.fromkeys(at[s] + new))
+        if len(both) > MAX_PLACES:
+            both = both[:MAX_PLACES] + [None]
+        seen[s] = list(dict.fromkeys(seen[s] + new))[:MAX_PLACES]
+        if (loose or seg.op in ("||", "|", "|&") or seg.end in ("|", "|&", "&")
+                or not all(p and os.path.isdir(p) for p in new)):
+            at[s] = both
+        else:
+            if seg.op == "&&":  # it ran if what follows in its && chain runs; after that, maybe not
+                later[s] = both
+            at[s] = new
 
 
 def undo_store():

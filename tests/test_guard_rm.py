@@ -1,4 +1,5 @@
 import os
+import time
 import unittest
 
 from tests.hooks_home import run_gate
@@ -148,6 +149,60 @@ class Bites(unittest.TestCase):
             for c in (c, c.replace("it's", "its")):
                 with self.subTest(command=c):
                     self.assertEqual(run(c)[0], 2, c)
+
+    def test_one_command_stays_one_command(self):
+        for c in ["rm -rf build \\\n  ~", "rm \\\n -rf \\\n ~", "r\\\nm -rf ~", "find ~ \\( -name a -o -name b \\) -delete",
+                  "rm -rf '' ~", "rm -rf \\; ~", "rm -rf $(echo x) ~", "rm 2>/dev/null -rf ~", "rm -rf ~ >/dev/null 2>&1"]:
+            with self.subTest(command=c):
+                self.assertEqual(run(c)[0], 2)
+        for c in ["rm -rf build \\\n  dist", "rm -rf build 2>/dev/null", "rm -rf '' build"]:
+            with self.subTest(command=c):
+                self.assertEqual(run(c)[0], 0)
+
+    def test_quotes_in_prose_never_hide_a_delete(self):
+        for c in ["# don't worry\nrm -rf ~\n# that's all", "cat > a <<'A'\ndon't\nA\nrm -rf ~\ncat > b <<'B'\nit's\nB",
+                  "python3 - <<'A'\n# don't\nA\nrm -rf ~\npython3 - <<'B'\n# it's\nB", "# ends in \\\nrm -rf ~",
+                  "echo \"$(grep \"don't\" f)\"; rm -rf ~; echo \"it's\"", "cat > x.sh <<'A'\n# don't\nrm -rf ~\n# it's\nA",
+                  "echo \"a\n\nb #1\"; rm -rf ~; echo \"c\n\nd #2\"", "bash <<< 'rm -rf ~'", "echo $(( $(rm -rf ~) ))",
+                  "cat <<EOF\n'$(rm -rf ~)'\nEOF", "diff <(rm -rf ~) x", "echo ${x:-$(rm -rf ~)}",
+                  "cat <<-EOF\n\tx\n\tEOF\nrm -rf ~"]:
+            with self.subTest(command=c):
+                self.assertEqual(run(c)[0], 2)
+        for c in ["# don't\nrm -rf build\n# it's", "cat > a <<'A'\ndon't\nA\nrm -rf build"]:
+            with self.subTest(command=c):
+                self.assertEqual(run(c)[0], 0)
+
+    def test_other_spellings_of_a_home_delete_blocked(self):
+        for c in ["ls -d ~/* | xargs -I{} rm -rf {}", "ls | xargs -I % rm -rf %", "ls | xargs --replace rm -rf {}",
+                  "ls | xargs -i rm -rf {}", "find -L ~ -delete", "find -H -O3 ~ -delete", "find -D stat ~ -delete",
+                  "find ~ -exec sh -c 'rm -rf \"$1\"' _ {} \\;", "find ~ -exec sudo rm -rf {} +", "sudo --user root rm -rf ~",
+                  "time -p rm -rf ~", "nice --adjustment 5 rm -rf ~", "timeout --signal KILL 5 rm -rf ~"]:
+            with self.subTest(command=c):
+                self.assertEqual(run(c)[0], 2)
+        for c in ["find -L build -delete", "ls | xargs -I{} rm -f {}", "find . -exec sh -c 'echo $1' _ {} \\;"]:
+            with self.subTest(command=c):
+                self.assertEqual(run(c)[0], 0)
+
+    def test_braces_expand_before_the_check(self):
+        for c in ["rm -rf ~/{,x}", "rm -rf /{etc,var}", "rm -rf /{tmp/x,{usr,y}}", "rm -rf /tmp/x{,/../..}", "r{m,} -rf ~",
+                  "rm -rf {1..9999} ~"]:
+            with self.subTest(command=c):
+                self.assertEqual(run(c)[0], 2)
+        self.assertEqual(run("rm -rf ~/{notes,old}", protect=HOME + "/notes")[0], 2)
+        for c in ["rm -rf build/{a,b}", "rm -rf '/{etc,var}'", "rm -rf x{1..3}", "git stash drop stash@{0} && rm -rf build",
+                  "rm -rf {}"]:
+            with self.subTest(command=c):
+                self.assertEqual(run(c)[0], 0)
+
+    def test_pwd_is_where_the_cd_went(self):
+        for c in ['cd ~ && rm -rf "$PWD"/*', "cd ~ && rm -rf ${PWD}"]:
+            with self.subTest(command=c):
+                self.assertEqual(run(c)[0], 2)
+
+    def test_many_cds_stay_quick(self):
+        started = time.monotonic()
+        self.assertEqual(run("; ".join(f"(cd d{i} && ls)" for i in range(20)))[0], 0)
+        self.assertLess(time.monotonic() - started, 2)
 
     def test_message_names_way_out(self):
         _, err = run("rm -rf ~")

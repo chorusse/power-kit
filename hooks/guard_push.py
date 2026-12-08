@@ -21,13 +21,17 @@ import os
 import re
 import subprocess
 
-from shellparse import SECRET_FILES, SECRETS, expand_home, follow_cd, name_of, normalise, read_command
+from shellparse import (SECRET_FILES, SECRETS, expand_home, follow, name_of, normalise, read_command, resolve_dir,
+                        unknown, without_substitutions)
 
 ALLOW = "powerkit:allow-secret"
+# The scan reads git's own diff format, whatever the repo's attributes or the user's config would make of it.
+DIFF = ("--no-ext-diff", "--no-textconv", "--text", "--no-color", "--unified=0", "--src-prefix=a/", "--dst-prefix=b/")
 
 
 def git(cwd, *args):
-    p = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=30)
+    p = subprocess.run(["git", "-C", cwd, *args], capture_output=True, encoding="utf-8",
+                       errors="replace", timeout=30)
     return p.stdout if p.returncode == 0 else None
 
 
@@ -43,9 +47,17 @@ def parse_push(args):
                or a.startswith("--config-env=") or (a.startswith("-c") and len(a) > 2)]
     flags = {a for a in rest if a.startswith("-")}
     short = "".join(a[1:] for a in flags if not a.startswith("--"))
-    plain = [a for a in rest if not a.startswith("-")]
+    plain, n, repo = [], 0, None
+    while n < len(rest):
+        if rest[n] == "--repo" and n + 1 < len(rest):
+            repo = rest[n + 1]
+        elif rest[n].startswith("--repo="):
+            repo = rest[n].split("=", 1)[1]
+        elif not rest[n].startswith("-"):
+            plain.append(rest[n])
+        n += 2 if rest[n] in ("-o", "--push-option", "--receive-pack", "--exec", "--repo") else 1
     refspecs = plain[1:]
-    return {"gdir": gdir, "remote": plain[0] if plain else None, "refspecs": refspecs,
+    return {"gdir": gdir, "remote": plain[0] if plain else repo, "refspecs": refspecs,
             "force": "--force" in flags or "f" in short or any(r.startswith("+") for r in refspecs),
             "delete": "--delete" in flags or "d" in short, "mirror": "--mirror" in flags,
             "all": "--all" in flags or "--branches" in flags, "tags": "--tags" in flags,
@@ -73,15 +85,34 @@ def expand_alias(cwd, args):
     return args
 
 
-def destinations(push, where):
+def switched_to(args, where):
+    """(branch, what it starts from if new) for a git checkout or switch, or None."""
+    i, rest = git_words(args)
+    if i >= len(args) or args[i] not in ("checkout", "switch") or "--" in rest:
+        return None
+    names = [a for a in rest if not a.startswith("-")]
+    made = {"-b", "-B", "-c", "-C", "--create", "--force-create", "--orphan"} & set(rest)
+    if names and (made or git(where, "rev-parse", "-q", "--verify", f"refs/heads/{names[0]}")
+                  or git(where, "rev-parse", "-q", "--verify", f"refs/remotes/origin/{names[0]}")):
+        return names[0], names[1] if len(names) > 1 else "HEAD"
+    return None
+
+
+def config(where, key):
+    return (git(where, "config", "--get", key) or "").strip()
+
+
+def destinations(push, where, switched=None):
     """(remote, [(src, dst)]): the remote and the branches a push would
     update. A push with no refspec goes where the branch's push target says,
-    so a feature branch that tracks main counts as a push to main."""
-    branch = (git(where, "symbolic-ref", "--short", "-q", "HEAD") or "").strip()
-    remote = push["remote"] or (git(where, "config", "--get", f"branch.{branch}.remote") or "origin").strip()
+    so a feature branch that tracks main counts as a push to main. switched is
+    the branch a checkout earlier in the command moves to."""
+    branch = switched or (git(where, "symbolic-ref", "--short", "-q", "HEAD") or "").strip()
+    remote = (push["remote"] or config(where, f"branch.{branch}.pushRemote") or config(where, "remote.pushDefault")
+              or config(where, f"branch.{branch}.remote") or "origin")
     target = branch
     if not push["refspecs"] and branch:
-        full = (git(where, "rev-parse", "--symbolic-full-name", "@{push}") or "").strip()
+        full = (git(where, "rev-parse", "--symbolic-full-name", f"{switched or ''}@{{push}}") or "").strip()
         merge = (git(where, "config", "--get", f"branch.{branch}.merge") or "").strip()
         mode = (git(where, "config", "--get", "push.default") or "simple").strip()
         if full.startswith(f"refs/remotes/{remote}/"):
@@ -94,7 +125,7 @@ def destinations(push, where):
         if push["delete"]:
             src, dst = "", src
         dst = (dst if colon or push["delete"] else (target if not push["refspecs"] else src)) or branch
-        dst = branch if dst == "HEAD" else dst.replace("refs/heads/", "")
+        dst = branch if dst in ("HEAD", "@") else dst.removeprefix("refs/").removeprefix("heads/")
         pushes.append((src, dst))
     return remote, pushes
 
@@ -145,26 +176,63 @@ def git_words(args):
     return i, args[i + 1:]
 
 
+ADD_DROPS = {"--patch", "--interactive", "--edit", "--quiet", "--verbose", "--dry-run"}
+
+
+def need(out):
+    """What git printed; a git that failed where it had to answer leaves the scan unfinished."""
+    if out is None:
+        raise OSError("git failed")
+    return out
+
+
 def check_add(where, rest):
     """git add: ask git what it would stage, then scan exactly that."""
-    flags = [a for a in rest if a.startswith("-") and a not in ("-p", "--patch", "-i", "--interactive", "-e", "--edit")]
-    paths = [a for a in rest if not a.startswith("-")]
-    out = git(where, "add", "--dry-run", *flags, "--", *paths)
-    if out is None:
-        return []
-    staged = [line[4:].strip("'") for line in out.splitlines() if line.startswith("add ")]
-    tracked = set((git(where, "ls-files", "-z", "--", *staged) or "").split("\0")) if staged else set()
+    ddash = rest.index("--") if "--" in rest else len(rest)
+    flags = [a for a in rest[:ddash] if a.startswith("-") and a not in ADD_DROPS]
+    flags = [re.sub(r"^-([a-zA-Z]*)", lambda m: "-" + re.sub("[pieqv]", "", m.group(1)), a) if not a.startswith("--") else a
+             for a in flags]
+    flags = [a for a in flags if a != "-"]
+    paths = [a for a in rest[:ddash] if not a.startswith("-")] + rest[ddash + 1:]
+    home = os.path.expanduser("~")
+    # a path only bash can name could be anything, so everything git could add is scanned
+    paths = list(dict.fromkeys(":/" if unknown(os.path.expandvars(p)) else os.path.expandvars(expand_home(p, home))
+                               for p in paths))
+    top = (git(where, "rev-parse", "--show-toplevel") or "").strip() or where
     found, untracked = [], []
+    missing = [p for p in paths if p != ":/" and not os.path.lexists(os.path.join(where, p)) and not set(p) & set("*?[:")]
+    found += [f"it would commit {p}" for p in missing if SECRET_FILES.search(p)]  # the command may make it first
+    paths_now = [p for p in paths if p not in missing]
+    if paths and not paths_now:
+        return found
+    def dry_run(paths):
+        return subprocess.run(["git", "-C", where, "add", "--dry-run", *flags, "--", *paths], capture_output=True,
+                              encoding="utf-8", errors="replace", timeout=30)
+    p = dry_run(paths_now)
+    if p.returncode and "did not match any files" in p.stderr:
+        p = dry_run([":/"])  # a glob the command may fill first: scan everything it could add
+    out = p.stdout
+    # an ignored path stops the real git add too; any other failure leaves it unread
+    if p.returncode and "ignored by one of your" not in p.stderr:
+        return found + ["the secret scan did not finish (git add --dry-run failed)"]
+    staged = [line[4:].strip("'") for line in out.splitlines() if line.startswith("add ")]
+    tracked = set(need(git(top, "ls-files", "-z", "--", *staged)).split("\0")) if staged else set()
+    changed = [rel for rel in staged if rel in tracked]
+    if changed:
+        found += staged_findings(need(git(top, "diff", *DIFF, "--", *changed)))
     for rel in staged:
-        full = os.path.join(where, rel)
-        if rel in tracked:
-            found += staged_findings(git(where, "diff", "-U0", "--no-color", "--", rel) or "")
-        else:
+        full = os.path.join(top, rel)
+        if rel not in tracked:
             try:
                 with open(full, errors="replace") as f:
                     untracked.append((rel, f.read(2_000_000)))
-            except OSError:
+            except IsADirectoryError:  # a repo inside this one: git records its commit, not its files
                 untracked.append((rel, ""))
+            except OSError:
+                if os.path.islink(full):
+                    untracked.append((rel, ""))
+                else:
+                    found.append(f"the secret scan did not finish ({rel} could not be read)")
     return found + staged_findings("", untracked)
 
 
@@ -175,9 +243,9 @@ COMMIT_VALUES = {"--message", "--file", "--author", "--date", "--reuse-message",
 def check_commit(where, rest):
     """git commit: the index as it stands, plus tracked changes for -a or named paths."""
     short = "".join(a[1:] for a in rest if a.startswith("-") and not a.startswith("--"))
-    diff = git(where, "diff", "--cached", "-U0", "--no-color") or ""
+    diff = need(git(where, "diff", "--cached", *DIFF))
     if "--all" in rest or "a" in short:
-        diff += git(where, "diff", "-U0", "--no-color") or ""
+        diff += need(git(where, "diff", *DIFF))
     paths, i = [], 0
     while i < len(rest):
         a = rest[i]
@@ -190,8 +258,9 @@ def check_commit(where, rest):
         if not a.startswith("-"):
             paths.append(a)
         i += 1
+    paths = [":/" if unknown(p) else p for p in paths]
     if paths:  # git commit <paths> commits their working copies, staged or not
-        diff += git(where, "diff", "-U0", "--no-color", "HEAD", "--", *paths) or ""
+        diff += git(where, "diff", *DIFF, "HEAD", "--", *paths) or ""
     return staged_findings(diff)
 
 
@@ -200,7 +269,7 @@ def scan(cwd, remote, srcs, signed, follow=False):
     would send (each commit once, however many refs carry it), the messages
     of those commits, and the messages of the annotated tags going out."""
     fmt = "--format=%x00%H %G?" if signed else "--format=%x00%H"
-    log = git(cwd, "log", "-p", "--no-renames", "--no-color", "--unified=0", fmt,
+    log = git(cwd, "log", "-p", "--no-renames", *DIFF, fmt,
               *srcs, "--not", f"--remotes={remote}")
     if log is None:
         return ["the secret scan did not finish (git log failed)"]
@@ -276,100 +345,186 @@ class Stage(str):
     """Reasons a git add or git commit stopped, as opposed to a push."""
 
 
-def git_folder(args, cwd):
-    """The folder git works in: -C, followed as a cd is."""
-    gdir = next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "-C"), None)
-    return follow_cd(cwd, [gdir]) if gdir else cwd
+STAGES = ("add", "stage", "commit", "push")
+CURRENT = re.compile(r"(?:\$\(|`)\s*git\s+(?:branch\s+--show-current|rev-parse\s+--abbrev-ref\s+HEAD)\s*(?:\)|`)")
 
 
-def check_stage(args, cwd, home):
-    """Reasons to stop a git add or git commit, git aliases expanded."""
-    where = git_folder(args, cwd)
-    args = [a for a in args if a != "$"]  # where a $( stood
-    if git(where, "rev-parse", "--git-dir") is None:
-        return []
+class Moves:
+    """What earlier git commands on the line change in a repo before a push: the branch it is on (and what a
+    new one starts from), what was merged, and the tags and branches made."""
+
+    def __init__(self):
+        self.on, self.merged, self.made = None, [], {}
+
+    def follow(self, args, where):
+        i, rest = git_words(args)
+        sub, names = (args[i] if i < len(args) else ""), [a for a in rest if not a.startswith("-")]
+        self.on = switched_to(args, where) or self.on
+        if sub in ("merge", "rebase", "cherry-pick", "reset"):
+            self.merged += names
+        elif sub in ("tag", "branch"):
+            self.made.update({names[0]: names[1] if len(names) > 1 else "HEAD"} if names else {})
+
+
+def readable(sub, words, prefix):
+    """git's words after its subcommand, with what bash would supply put in terms the checks read."""
+    if sub in ("add", "stage"):
+        fed = any(name_of(w) == "xargs" for w in prefix) or any(w.startswith("--pathspec-from-file") for w in words)
+        return [w for w in words if not w.startswith("--pathspec-from-file")] + ([":/"] if fed else [])
+    if sub == "commit":
+        return words
+    if sub == "push":
+        words = ["HEAD" if CURRENT.fullmatch(w) else w for w in words]
+        if any(w in ("--force", "--delete") or re.fullmatch(r"-[a-zA-Z]*[fd][a-zA-Z]*", w) for w in words):
+            return words
+    return without_substitutions(words)
+
+
+def git_folders(args, places):
+    """The folders git may work in, from its words and the folders the shell may be in: -C followed as a cd
+    is. None is a folder only bash knows."""
+    i, _ = git_words(args)
+    for n, a in enumerate(args[:i]):
+        if a == "-C" and n + 1 < len(args):
+            places = [resolve_dir(args[n + 1], p) for p in places]
+    return list(dict.fromkeys(places))
+
+
+def is_repo(where):
+    return where is not None and os.path.isdir(where) and git(where, "rev-parse", "--git-dir") is not None
+
+
+def git_calls(segs, cwd):
+    """(git's words, the repos it may work in, the Moves in each so far, unclear) for each git command.
+    unclear: an add, commit or push in a folder only bash knows, or a repo this same command makes."""
+    made, moves = False, {}
+    for seg, places in follow(segs, cwd):
+        made = made or (name_of(seg[0]) == "gh" and seg[1:3] in (["repo", "clone"], ["repo", "fork"], ["repo", "create"]))
+        if name_of(seg[0]) != "git":
+            continue
+        args = seg[1:]
+        wheres = git_folders(args, places)
+        i, _ = git_words(args)
+        sub = args[i] if i < len(args) else ""
+        args = args[:i] + without_substitutions(args[i:i + 1]) + readable(sub, args[i + 1:], seg.prefix)
+        repos = [w for w in wheres if is_repo(w)]
+        elsewhere = any(a.startswith(("--git-dir", "--work-tree")) for a in args[:i]) or any(
+            w.startswith(("GIT_DIR=", "GIT_WORK_TREE=")) for w in seg.prefix)
+        unclear = sub in STAGES and (elsewhere or None in wheres or (made and not repos))
+        made = made or sub in ("init", "clone", "worktree")
+        yield args, repos, moves, unclear
+        for where in repos:
+            moves.setdefault(where, Moves()).follow(args, where)
+
+
+def check_stage(args, where):
+    """Reasons to stop a git add or git commit in the repo at where, git aliases expanded."""
     expanded = expand_alias(where, args) or args
     i, rest = git_words(expanded)
     sub = expanded[i] if i < len(expanded) else None
-    if sub == "add":
+    if sub in ("add", "stage"):
         return check_add(where, rest)
     if sub == "commit":
         return check_commit(where, rest)
     return []
 
 
-def find_push(args, cwd, home):
-    """(push, repo folder) for git words that push, git aliases expanded;
-    (UNREADABLE, folder) for a shell alias; (None, None) otherwise."""
-    where = git_folder(args, cwd)
-    args = [a for a in args if a != "$"]  # where a $( stood
-    if git(where, "rev-parse", "--git-dir") is None:
-        return None, None
+def find_push(args, where):
+    """What git words push from the repo at where, git aliases expanded; UNREADABLE for a shell alias, else None."""
     expanded = expand_alias(where, args)
-    if expanded is None:
-        return UNREADABLE, where
-    push = parse_push(expanded)
-    return (push, where) if push else (None, None)
+    return UNREADABLE if expanded is None else parse_push(expanded)
 
 
-def names_git(gone):
-    return bool(re.search(r"\b(git|add|commit|push)\b", gone))
+def names_git(text):
+    return bool(re.search(r"\bgit\b[\s\S]*\b(add|commit|push)\b", text))
 
 
 def check(command, cwd):
     got = read_command(command, names_git)
     if got is None:
-        return UNPARSED if re.search(r"\bgit\b[\s\S]*\b(add|commit|push)\b", normalise(command)) else None
-    segs, command = got
-    home = os.path.expanduser("~")
-    for seg in segs:
-        if name_of(seg[0]) == "cd" and len(seg) > 1:
-            cwd = follow_cd(cwd, seg[1:])
-            continue
-        if name_of(seg[0]) != "git":
-            continue
-        reasons = check_stage(seg[1:], cwd, home)
-        if reasons:
-            return Stage("; ".join(reasons))
-        push, where = find_push(seg[1:], cwd, home)
-        if not push:
-            continue
-        if push == UNREADABLE:
-            return "a git alias that runs a shell command, so what it pushes cannot be checked"
-        remote, pushes = destinations(push, where)
-        keep = protected(where)
-        reasons = []
-        if push["mirror"]:
-            reasons.append("a mirror push, which would rewrite every remote branch")
-        for src, dst in pushes:
-            if dst in keep and not src:
-                reasons.append(f"a push that deletes {dst}")
-            elif dst in keep and push["force"]:
-                reasons.append(f"a force push to {dst}")
-        srcs = [src for src, _ in pushes if src]
-        if push["all"] or push["mirror"]:
-            srcs.append("--branches")
-        if push["tags"] or push["mirror"]:
-            srcs.append("--tags")
-        signed = (git(where, "config", "--bool", "--get", "powerkit.requireSigned") or "").strip() == "true"
-        follow = push["follow"]
-        if follow is None:  # the last of --follow-tags and --no-follow-tags wins over push.followTags
-            # config given where the repo's own cannot show it (-c, GIT_CONFIG_*) counts as followTags on
-            follow = (push["follow_set"] or "GIT_CONFIG" in command
-                      or any(v in os.environ for v in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"))
-                      or (git(where, "config", "--bool", "--get", "push.followTags") or "").strip() == "true")
-        if srcs:
-            reasons += scan(where, remote, srcs, signed, follow)
-        if reasons:
-            return "; ".join(reasons)
+        return UNPARSED if names_git(normalise(command)) else None
+    for seg, places in follow(got.segs, cwd):
+        reason = check_gh(seg, places)
+        if reason:
+            return reason
+    for args, repos, moves, unclear in git_calls(got.segs, cwd):
+        if unclear:
+            return UNPARSED
+        for where in repos:
+            reasons = check_stage(args, where)
+            if reasons:
+                return Stage("; ".join(reasons))
+            reason = check_push(args, where, moves.get(where) or Moves(), command)
+            if reason:
+                return reason
     return None
+
+
+def check_gh(seg, places):
+    """Why a gh repo create --push stops: it sends the whole history to a new remote."""
+    if name_of(seg[0]) != "gh" or seg[1:3] != ["repo", "create"] or "--push" not in seg:
+        return None
+    source = next((a.split("=", 1)[1] for a in seg if a.startswith("--source=")), None)
+    for flag in ("--source", "-s"):
+        if flag in seg[:-1]:
+            source = seg[seg.index(flag) + 1]
+    wheres = [resolve_dir(source or ".", p) for p in places]
+    if None in wheres:
+        return UNPARSED
+    reasons = [r for w in wheres if is_repo(w) for r in scan(w, "no-remote-yet", ["HEAD"], False)]
+    return "; ".join(dict.fromkeys(reasons)) or None
+
+
+def check_push(args, where, moves, command):
+    """Why a push from the repo at where stops, or None."""
+    push = find_push(args, where)
+    if not push:
+        return None
+    if push == UNREADABLE:
+        return "a git alias that runs a shell command, so what it pushes cannot be checked"
+    branch, start = moves.on or (None, None)
+    remote, pushes = destinations(push, where, branch)
+    keep = protected(where)
+    reasons = []
+    if push["mirror"]:
+        reasons.append("a mirror push, which would rewrite every remote branch")
+    elif (push["force"] or push["delete"]) and any(map(unknown, push["refspecs"])):
+        reasons.append("a force push to a branch only the shell knows")
+    elif push["force"] and (push["all"] or any("*" in dst for _, dst in pushes)):
+        reasons.append("a force push to every branch")
+    for src, dst in pushes:
+        if dst in keep and not src:
+            reasons.append(f"a push that deletes {dst}")
+        elif dst in keep and push["force"]:
+            reasons.append(f"a force push to {dst}")
+    srcs = ["--branches" if "*" in src else src for src, _ in pushes if src]
+    def known(ref):
+        return git(where, "rev-parse", "-q", "--verify", ref) is not None
+    if branch:  # HEAD will be the branch an earlier checkout moves to, or makes
+        srcs = [(branch if known(branch) else start) if s in (branch, "HEAD", "@") else s for s in srcs]
+    srcs = [moves.made[s] if s in moves.made and not known(s) else s for s in srcs]
+    srcs += [m for m in moves.merged if known(m)] if srcs else []
+    if push["all"] or push["mirror"]:
+        srcs.append("--branches")
+    if push["tags"] or push["mirror"]:
+        srcs.append("--tags")
+    signed = (git(where, "config", "--bool", "--get", "powerkit.requireSigned") or "").strip() == "true"
+    follow = push["follow"]
+    if follow is None:  # the last of --follow-tags and --no-follow-tags wins over push.followTags
+        # config given where the repo's own cannot show it (-c, GIT_CONFIG_*) counts as followTags on
+        follow = (push["follow_set"] or "GIT_CONFIG" in command
+                  or any(v in os.environ for v in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"))
+                  or (git(where, "config", "--bool", "--get", "push.followTags") or "").strip() == "true")
+    if srcs:
+        reasons += scan(where, remote, srcs, signed, follow)
+    return "; ".join(reasons) or None
 
 
 def block(command, cwd):
     """The message that blocks this push, or None."""
     try:
         reason = check(command, cwd)
-    except (OSError, subprocess.SubprocessError) as e:
+    except Exception as e:  # whatever stopped the scan, the command is unread
         reason = f"the secret scan did not finish ({e})"
     if not reason:
         return None
