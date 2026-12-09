@@ -194,6 +194,73 @@ class Bites(unittest.TestCase):
             with self.subTest(command=c):
                 self.assertEqual(run(c)[0], 0)
 
+    def test_a_big_brace_range_beside_a_harmless_rm_allowed(self):
+        self.assertEqual(run("rm -f x.log; for i in {1..300}; do echo $i; done")[0], 0)
+        self.assertEqual(run("rm -rf x{1..100}{1..100}")[0], 2)
+
+    def test_variable_the_line_sets_is_judged_by_its_value(self):
+        for c in ["D=/tmp/x/y; rm -rf $D", 'D=/tmp/x/y && rm -rf "$D" && mkdir $D', "D=/tmp/x\nrm -rf ${D}/*",
+                  "ls && D=/tmp/x && rm -rf $D", "S=/tmp/x; T=$S/site; rm -rf $T/a", "D=/tmp/x; cd $D && rm -rf *",
+                  "D=build; rm -rf $D", "D=/tmp/x; for i in 1 2; do rm -rf $D/$D; done"]:
+            with self.subTest(command=c):
+                self.assertEqual(run(c)[0], 0)
+
+    def test_variable_that_may_hold_something_else_blocked(self):
+        for c in ["D=~; rm -rf $D", "D=/; rm -rf $D", "D=/home; S=$D/alex; rm -rf $S", "D=; rm -rf $D/*", 'D="/tmp/a /"; rm -rf $D',
+                  "D='/tmp/a *'; rm -rf $D", "ls && D=/tmp/x; rm -rf $D/*", "ls || D=/tmp/x; rm -rf $D/*", "D=/tmp/x | ls; rm -rf $D/*",
+                  "D=/tmp/x & rm -rf $D/*", "(D=/tmp/x); rm -rf $D/*", "(ls; D=/tmp/x; ls); rm -rf $D/*", "if ls\nthen\nD=/tmp/x\nfi\nrm -rf $D/*",
+                  "ls && time {\nD=/tmp/x\n}\nrm -rf $D/*", "f() {\nD=/tmp/x\n}\nrm -rf $D/*", "rm -rf $D/*; D=/tmp/x",
+                  "D=/tmp/x; D=/; rm -rf $D", "D=/tmp/x; read D; rm -rf $D", "D=/tmp/x; unset D; rm -rf $D/*",
+                  "D=/tmp/x; for D in / ~; do rm -rf $D; done", "D=/tmp/x; D+=/../..; rm -rf $D", "D=/tmp/x; ((D=1)); rm -rf /$D",
+                  "D=/tmp/x; eval \"$E\"; rm -rf $D", "D=/tmp/x; source ./env; rm -rf $D", "D=/tmp/x; . ./env; rm -rf $D",
+                  "IFS=/; D=/tmp/x; rm -rf $D", "D=/tmp/x; bash -c 'rm -rf $D/*'", "D=/tmp/x; bash <<'EOF'\nrm -rf $D/*\nEOF",
+                  "D=/tmp/x rm -rf $D/*", "PWD=/tmp/x; cd ~; rm -rf ${PWD%y}", "D=$(echo /); rm -rf $D", "UID=/srv/x; rm -rf $UID"]:
+            with self.subTest(command=c):
+                self.assertEqual(run(c)[0], 2)
+
+    def test_tilde_forms_only_bash_knows_blocked(self):
+        for c in ["rm -rf ~alex", "rm -rf ~+", "D=~root; rm -rf $D", "D=~root; rm -rf /$D", "D=~+/..; rm -rf $D", 'cd "$X"; rm -rf ~alex',
+                  "D=~root; cd $D; rm -rf *", "cd ~root && rm -rf *"]:
+            with self.subTest(command=c):
+                self.assertEqual(run(c)[0], 2)
+        for c in ["rm -rf ./~x", "rm -rf build~", "D=~/project/dist; rm -rf $D"]:
+            with self.subTest(command=c):
+                self.assertEqual(run(c)[0], 0)
+
+    def test_a_doubled_slash_hides_nothing(self):
+        for c in ["rm -rf //home/alex", "D=~; rm -rf /$D", "rm -rf //etc"]:
+            with self.subTest(command=c):
+                self.assertEqual(run(c)[0], 2)
+
+    def test_plain_name_is_safe_after_any_cd(self):
+        for c in ['cd "$(git rev-parse --show-toplevel)" && rm -rf node_modules', "cd - && rm -rf build/out", 'cd "$X" && rm -rf dist/*',
+                  "popd; rm -rf ./build"]:
+            with self.subTest(command=c):
+                self.assertEqual(run(c)[0], 0)
+        for c in ['cd "$X" && rm -rf .', 'cd "$X" && rm -rf ..', 'cd "$X" && rm -rf *', 'cd "$X" && rm -rf a/../..', 'cd "$X" && rm -rf usr',
+                  'cd "$X" && rm -rf alex', 'cd "$X" && rm -rf */cache', 'cd "$X" && rm -rf home/alex', 'cd "$X" && rm -rf .claude']:
+            with self.subTest(command=c):
+                self.assertEqual(run(c, protect=HOME + "/.claude")[0], 2)
+        for c in ['cd "$X" && rm -rf notes', 'cd "$X" && rm -rf data/notes', 'cd "$X" && rm -rf notes/vault']:
+            with self.subTest(command=c):
+                self.assertEqual(run(c, protect="/data/notes/vault")[0], 2)
+
+    def test_what_find_or_xargs_feeds_an_rm_is_judged(self):
+        for c in ["find ~ -type f | xargs rm -f", "find ~ -type f | grep x | xargs -0 rm", "(find ~) | xargs rm -f",
+                  "find ~ | xargs -I{} sh -c 'rm -f {}'", "ls -d ~/* | xargs -I{} sh -c 'rm -rf {}'",
+                  "ls -d ~/* | xargs -I{} bash -c 'cd {} && rm -rf *'", "find ~ -exec sh -c 'rm -rf {}' \\;",
+                  "find ~ -exec sh -c 'echo; rm {}' \\;"]:
+            with self.subTest(command=c):
+                self.assertEqual(run(c)[0], 2)
+        for c in ["find build -type f | xargs rm -f", "ls | xargs rm -f", "find ~ | head; ls | xargs rm -f",
+                  "find ~ -name x | xargs grep y", "find build -exec sh -c 'rm {}' \\;", "find ~ -name x | xargs -I{} sh -c 'wc {}'"]:
+            with self.subTest(command=c):
+                self.assertEqual(run(c)[0], 0)
+
+    def test_delete_in_a_one_line_function_blocked(self):
+        self.assertEqual(run("function f { rm -rf ~; }; f")[0], 2)
+        self.assertEqual(run("function f { rm -rf build; }; f")[0], 0)
+
     def test_pwd_is_where_the_cd_went(self):
         for c in ['cd ~ && rm -rf "$PWD"/*', "cd ~ && rm -rf ${PWD}"]:
             with self.subTest(command=c):

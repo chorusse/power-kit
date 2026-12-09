@@ -15,9 +15,10 @@ denies it.
 import json
 import os
 import re
+import shlex
 
 from guard_push import destinations, find_push, git_calls, protected, UNREADABLE
-from shellparse import expand_home, follow, name_of, normalise, read_command, unknown, without_substitutions
+from shellparse import SHELLS, expand_home, follow, name_of, normalise, read_command, unknown, without_substitutions
 
 PUBLISH = {
     "npm": {"publish", "unpublish", "deprecate"}, "pnpm": {"publish"}, "yarn": {"publish"},
@@ -55,7 +56,15 @@ MIGRATIONS = [
     ("sequelize", re.compile(r"\bdb:(migrate|drop)\b")),
 ]
 RISKY_WORDS = {"publish", "deploy", "push", "apply", "destroy", "upload", "release", "drop", "delete"}
-RUNNERS = {"npx", "bunx"}
+RUNNERS = {"npx", "bunx", "uvx"}
+# project runners, with the words after which they run another command
+RUN_WORDS = {
+    "bundle": {"exec"}, "uv": {"run"}, "poetry": {"run"}, "pipenv": {"run"}, "pdm": {"run"}, "hatch": {"run"},
+    "rye": {"run"}, "pipx": {"run"}, "npm": {"exec", "x"}, "pnpm": {"exec", "dlx"}, "yarn": {"exec", "dlx", "run"},
+    "bun": {"x", "run"}, "docker": {"exec", "run"}, "podman": {"exec", "run"}, "docker-compose": {"exec", "run"},
+    "podman-compose": {"exec", "run"}, "kubectl": {"exec"}, "oc": {"exec"}, "heroku": {"run"},
+    "mise": {"exec", "x"}, "direnv": {"exec"}, "doppler": {"run"}, "op": {"run"},
+}
 SQL_WORDS = {"drop", "delete", "truncate", "update", "alter", "flushall", "flushdb", "deletemany"}
 DRY_VALUES = {"true", "1", "yes", "client", "server"}
 VALUE_OPTS = {"--otp", "--tag", "--manifest-path", "-w", "--workspace", "--prefix", "--context", "-C", "-H", "--host", "-c", "--config", "--registry",
@@ -89,22 +98,45 @@ def watched_names():
             | {tool for tool, _ in MIGRATIONS} | {"manage.py"})
 
 
-def unwrap(name, args):
-    """npx/bunx/pnpm dlx/yarn dlx/python -m run the next word as the command."""
-    if name in RUNNERS and words(args):
-        rest = args[args.index(words(args)[0]):]
-        return name_of(rest[0]), rest[1:]
-    if name in ("pnpm", "yarn") and args[:1] == ["dlx"] and len(args) > 1:
-        return name_of(args[1]), args[2:]
-    if re.fullmatch(r"python3?(\.\d+)?", name) and "-m" in args and args.index("-m") + 1 < len(args):
-        i = args.index("-m")
-        return args[i + 1], args[i + 2:]
-    return name, args
+def layers(name, args, cwd):
+    """The command, then each one it may run: npx X, bundle exec X, docker compose exec db X, python -m X.
+    A runner's own options cannot all be told from the command, so every watched word after it counts."""
+    out, start = [(name, args)], None
+    first = subcommand(args)
+    if re.fullmatch(r"python3?(\.\d+)?", name) and "-m" in args[:-1]:
+        i = args.index("-m") + 1
+        return out + [(args[i], args[i + 1:])]
+    if name in RUNNERS:
+        start = 0
+    elif name in RUN_WORDS:
+        start = next((i + 1 for i, a in enumerate(args) if a in RUN_WORDS[name]), None)
+    if start is None and name in ("pnpm", "yarn", "bun") and not package_script(cwd, first):
+        tool = name_of(first)  # yarn wrangler deploy
+        return out + ([(tool, args[args.index(first) + 1:])] if first and tool in watched_names() else [])
+    lead = True
+    for i in range(len(args) if start is None else start, len(args)):
+        if args[i].startswith("-"):
+            continue
+        tool = name_of(args[i])
+        if tool in watched_names() or tool in SHELLS or (lead and unknown(tool)):
+            out.append((tool, args[i + 1:]))
+        lead = False
+    return out
 
 
 def classify(name, args, cwd, depth):
     """Why this one simple command waits for the user, or None."""
-    name, args = unwrap(name, args)
+    for n, (tool, rest) in enumerate(layers(name, args, cwd)):
+        if n and tool in SHELLS:
+            why = judge(shlex.join([tool, *rest]), cwd, depth + 1) if depth < DEPTH else None
+        else:
+            why = classify_one(tool, rest, cwd, depth)
+        if why:
+            return why
+    return None
+
+
+def classify_one(name, args, cwd, depth):
     w = words(args)
     if unknown(name) and RISKY_WORDS & set(w):
         return f"{name} {' '.join(w[:2])}: a command held in a variable, so it cannot be checked"
@@ -243,7 +275,7 @@ def judge(command, cwd, depth=0):
         return f"a command naming {hit[0]} that could not be read (could not be checked)" if hit else None
     segs, command = got.segs, got.text
     home = os.path.expanduser("~")
-    if any(name_of(seg[0]) in SQL_CLIENTS for seg in segs):
+    if any(tool in SQL_CLIENTS for seg in segs for tool, _ in layers(name_of(seg[0]), seg[1:], cwd)):
         # the whole line, and files fed in by < or cat: SQL can arrive in a heredoc or a pipe
         fed = re.findall(r"<\s*([^\s<>|;&]+)", command)
         fed += [a for seg in segs if name_of(seg[0]) == "cat" for a in seg[1:] if not a.startswith("-")]

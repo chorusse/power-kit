@@ -9,9 +9,10 @@ be parsed.
 import json
 import os
 import re
+import shlex
 
-from shellparse import (CLAUDE_HOME, MAX_PLACES, expand_home, glob_root, name_of, operands, read_command,
-                        strip_prefixes, undo_store, unknown)
+from shellparse import (CLAUDE_HOME, MAX_PLACES, SHELLS, expand_home, glob_root, name_of, operands, read_command,
+                        segments, strip_prefixes, undo_store, unknown)
 
 PROTECTED = {"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64",
              "/opt", "/proc", "/root", "/sbin", "/srv", "/sys", "/usr", "/var",
@@ -39,7 +40,7 @@ def resolve(target, home, cwd):
     t = glob_root(expand_home(target, home))
     if not os.path.isabs(t):
         t = os.path.join(cwd, t)
-    return os.path.normpath(t)
+    return re.sub("^//", "/", os.path.normpath(t))  # normpath keeps a leading //
 
 
 def extra_protected():
@@ -65,6 +66,25 @@ def danger(target, home, cwd, extra=()):
     return None
 
 
+def unreadable(path):
+    """Only bash knows where it is: a variable, or ~user, ~+ and ~- once ~ itself is filled in."""
+    return unknown(path) or path.startswith("~")
+
+
+def anywhere(target, home, extra=()):
+    """The protected path a relative target could be from some folder, or None: build is safe wherever
+    the shell is, while . and .. and usr are not."""
+    t = os.path.normpath(glob_root(target))
+    if t == "." or t.split("/")[0] == "..":
+        return UNPARSED
+    for keep in [*PROTECTED, os.path.normpath(home), *extra]:
+        while keep != "/":
+            if keep.endswith("/" + t):
+                return UNPARSED
+            keep = os.path.dirname(keep)
+    return None
+
+
 def find_deletes(args):
     """find with -delete, or -exec/-execdir running rm."""
     return "-delete" in args or any(a in ("-exec", "-execdir", "-ok", "-okdir") and i + 1 < len(args)
@@ -73,6 +93,11 @@ def find_deletes(args):
 
 def runs_rm(words):
     words = strip_prefixes(words)
+    if words and name_of(words[0]) in SHELLS:
+        try:
+            return any(name_of(seg[0]) == "rm" for seg in segments(shlex.join(words)))
+        except ValueError:
+            return True
     return bool(words) and name_of(words[0]) == "rm"
 
 
@@ -103,8 +128,9 @@ def check(command, home, cwd, extra=()):
     """The protected path a recursive delete hits, UNPARSED, or None to allow.
 
     A relative operand is checked against every folder the command may be in
-    by then (a cd inside a subshell does not move the outer shell), and a cd
-    the guard cannot follow (cd -, popd) makes relative operands unreadable.
+    by then (a cd inside a subshell does not move the outer shell). After a cd
+    the guard cannot follow (cd -, popd, cd "$(...)"), one passes only if no
+    folder could make it a protected path.
     """
     got = read_command(command, lambda text: bool(DELETES.search(text)))
     if got is None:
@@ -112,11 +138,12 @@ def check(command, home, cwd, extra=()):
     places = [cwd]
     for seg in got.segs:
         name, args = name_of(seg[0]), seg[1:]
+        fed = placeholder(seg.prefix)
         if name in ("cd", "pushd"):
-            dest = operands(args)
+            dest = [got.fill(a, seg) for a in operands(args)]
             if not dest:
                 places.append(home)
-            elif dest[0] == "-" or unknown(os.path.expandvars(expand_home(dest[0], home))):
+            elif dest[0] == "-" or (fed and fed in dest[0]) or unreadable(os.path.expandvars(expand_home(dest[0], home))):
                 places.append(None)
             else:
                 # resolved from every folder the shell may be in; the old ones stay possible
@@ -131,29 +158,31 @@ def check(command, home, cwd, extra=()):
             continue
         if name == "find":
             targets = find_starts(args) if find_deletes(args) else []
-        elif name == "rm" and is_recursive(args):
-            targets = operands(args)
-            if not targets:
-                return UNPARSED  # rm -r with nothing to judge: xargs or similar feeds it
-            fed = placeholder(seg.prefix)
-            if fed and any(fed in a for a in targets):
-                return UNPARSED
+        elif name == "rm":
+            # find ~ | xargs rm deletes what find names
+            targets = [a for up in seg.feeds if name_of(up[0]) == "find" for a in find_starts(up[1:])
+                       if "xargs" in map(name_of, seg.prefix)]
+            if is_recursive(args):
+                targets += operands(args)
+                if not operands(args):
+                    return UNPARSED  # rm -r with nothing to judge: xargs or similar feeds it
+                if fed and any(fed in a for a in targets):
+                    return UNPARSED
         else:
             continue
         for a in targets:
+            a = got.fill(a, seg)
             a = re.sub(r"^\$(?:\{PWD\}|PWD\b)", ".", a)  # the folder a cd left it in, not the hook's
             a = os.path.expandvars(expand_home(a, home))
-            if unknown(a):
+            if unreadable(a):
                 return UNPARSED
             if os.path.isabs(a):
                 hit = danger(a, home, "/", extra)
                 if hit:
                     return hit
                 continue
-            if None in places:
-                return UNPARSED
             for place in places:
-                hit = danger(a, home, place, extra)
+                hit = danger(a, home, place, extra) if place else anywhere(a, home, extra)
                 if hit:
                     return hit
     return None

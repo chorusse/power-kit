@@ -94,6 +94,7 @@ def bash_call():
 
 
 SEPARATORS = ";&|()\n"
+PIPES = ("|", "|&")
 WORD_STARTS = " \t" + SEPARATORS
 HEREDOC = re.compile(r"<<-?\s*(?:'(\w+)'|\"(\w+)\"|\\(\w+)|(\w+))")
 # A git commit, tag or note reading its message from a heredoc (-F - or --file -). Git never runs a
@@ -245,7 +246,7 @@ def is_cat_doc(body):
     return bool(m) and (m.group(1) != "" or not expands(body))
 
 
-MAX_BRACES = 256
+MAX_BRACES = 4096
 HIDE, SHOW = str.maketrans("{},", "\ue000\ue001\ue002"), str.maketrans("\ue000\ue001\ue002", "{},")
 
 
@@ -274,9 +275,12 @@ def braces(word):
             parts = [str(n) if span[1] else chr(n) for n in range(min(a, b), max(a, b) + 1)]
         else:
             continue
-        out = [word[:i] + head + tail for part in parts for head in braces(part) for tail in braces(word[j + 1:])]
-        if len(out) > MAX_BRACES:
-            raise ValueError("too many words in braces")
+        out, tails = [], braces(word[j + 1:])
+        for part in parts:
+            heads = braces(part)
+            if len(out) + len(heads) * len(tails) > MAX_BRACES:  # before making them: {1..4000}{1..4000} is 16 million
+                raise ValueError("too many words in braces")
+            out += [word[:i] + head + tail for head in heads for tail in tails]
         return out
     return [word]
 
@@ -289,21 +293,45 @@ class Word(str):
 class Seg(list):
     """The words of one simple command, prefixes dropped, with what stood around it: the prefix words,
     the operators before and after it, its redirects as (operator, target), the subshell it runs in,
-    and whether a compound command opened on it."""
-    prefix = redirects = scope = ()
+    the commands piped into it (feeds), whether a compound command opened on it, and, for a command of
+    the line itself, its place in order and the && chain it is in."""
+    prefix = redirects = scope = feeds = ()
     op = end = ""
     loose = False
+    order = chain = None
 
 
 class Reading:
     """A command as bash reads it: segs, the heredoc bodies that could not be read as commands
-    (unread), and the text without a commit message."""
+    (unread), the text without a commit message, and the variables the line sets to plain text."""
 
     def __init__(self, text):
-        self.segs, self.unread, self.text = [], [], text
+        self.segs, self.unread, self.text, self.whole = [], [], text, text
+        self.vars = {}  # name: (value, how many segs came before it, the && chain it needs or None)
+
+    def fill(self, word, seg):
+        """The word with each variable the line surely set by then, and nothing else can have set, filled in."""
+        if seg.order is None or not self.vars:
+            return word
+        if "IFS" in self.whole or any(name_of(s[0]) in ("eval", "source", ".") for s in self.segs):
+            return word
+
+        def value(m):
+            name = m.group(1) or m.group(2)
+            text, order, chain = self.vars.get(name, (None, 0, None))
+            # a second bare mention (read D, for D in, unset D, D+=x) could change it
+            if (text is None or order > seg.order or chain not in (None, seg.chain)
+                    or len(re.findall(rf"(?<![\w$])(?<!\$\{{){name}(?!\w)", self.whole)) != 1):
+                return m.group()
+            return text
+        return VARIABLE.sub(value, word)
 
 
 MAX_DEPTH = 40
+VARIABLE = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
+ASSIGNMENT = re.compile(r"([A-Za-z_]\w*)=(.*)", re.S)
+PLAIN_VALUE = re.compile(r"[\w./@%+:-]+")  # no space or glob: it stays one word unquoted; no ~user; never empty
+SET_BY_BASH = {"PWD", "OLDPWD", "UID", "EUID", "PPID", "RANDOM", "SECONDS", "LINENO", "SHLVL", "BASHPID", "_"}
 PLAIN = re.compile(r"[^\\\s'\"`$#&|;()<>]+")
 OPERATOR = re.compile(r"&&|\|\||\|&|;;&|;;|;&|[;&|()\n]")
 REDIRECT = re.compile(r"&>>?|<<<|<<-|<<|<>|<&|<|>>|>&|>\||>")
@@ -321,6 +349,7 @@ class Lexer:
         self.out = Reading(text)
         self.scope, self.ids = (), 0
         self.op, self.start, self.docs = "", 0, []
+        self.chain, self.pipe, self.compound = 0, (), False
         self.word, self.redirect = None, None
         self.fresh()
 
@@ -343,6 +372,7 @@ class Lexer:
         word.subs = tuple(self.subs)
         if self.redirect in ("<<", "<<-"):
             self.docs.append((str(word), self.redirect == "<<-", not self.bare, self.start))
+            self.redirects.append((self.redirect, word))
         elif self.redirect:
             self.redirects.append((self.redirect, word))
         elif "{" in made:
@@ -376,7 +406,11 @@ class Lexer:
         words, redirects, bodies = self.words, self.redirects, self.bodies
         self.fresh()
         if words or redirects:
+            self.chain += self.op != "&&"
+            self.compound = self.compound or any(w in COMPOUND for w in words)
             rest = strip_prefixes(words)
+            if not rest and not redirects:
+                self.assign(words, operator)
             if not rest and any(">" in op for op, _ in redirects):
                 rest = [Word(":")]  # `> file` alone empties it
             if rest:
@@ -384,6 +418,10 @@ class Lexer:
                 seg.prefix, seg.redirects, seg.scope = tuple(words[:len(words) - len(rest)]), redirects, self.scope
                 seg.op, seg.end = self.op, operator
                 seg.loose = bool(words) and words[0] in COMPOUND
+                seg.feeds = self.pipe if self.op in PIPES else ()
+                self.pipe = seg.feeds + (seg,)
+                if self.depth == 0:
+                    seg.order, seg.chain = len(self.out.segs), self.chain
                 self.out.segs.append(seg)
                 self.unwrap(seg)
             elif words and words[0] in COMPOUND:
@@ -392,6 +430,23 @@ class Lexer:
                 self.child(body)
         if operator != "\n" or words or redirects:  # a newline after && or | carries on
             self.op = operator
+
+    def assign(self, words, operator):
+        """Note D=/plain/path standing as a command of its own, where it surely runs: after ; or a newline
+        outside any compound command, or inside an && chain, where it holds for the rest of that chain."""
+        if (self.depth or self.scope or operator not in ("", ";", "\n", "&&")
+                or self.op not in ("", ";", "\n", "&&") or self.compound):
+            return
+        for word in words:
+            m = ASSIGNMENT.fullmatch(word)
+            if not m or m.group(1) in SET_BY_BASH:
+                return
+            here = Seg()
+            here.order, here.chain = len(self.out.segs), self.chain
+            value = expand_home(self.out.fill(m.group(2), here), os.path.expanduser("~"))
+            if word.subs or not PLAIN_VALUE.fullmatch(value):
+                return
+            self.out.vars[m.group(1)] = value, len(self.out.segs), self.chain if self.op == "&&" else None
 
     def marker(self):
         seg = Seg([Word(":")])
@@ -402,8 +457,12 @@ class Lexer:
         name = name_of(seg[0])
         flag = next((i for i, a in enumerate(seg[1:], 1) if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a)), None)
         if name in SHELLS:
+            before = len(self.out.segs)
             if flag is not None and flag + 1 < len(seg):
                 self.child(seg[flag + 1])
+            if "xargs" in map(name_of, seg.prefix):  # what feeds the shell feeds what it runs
+                for run in self.out.segs[before:]:
+                    run.prefix, run.feeds = seg.prefix + run.prefix, seg.feeds + run.feeds
             for op, target in seg.redirects:
                 if op == "<<<":
                     self.child(target)
@@ -612,6 +671,8 @@ def strip_prefixes(words):
         name = name_of(w)
         if w in RESERVED or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w):
             i += 1
+        elif w == "function":  # function NAME { COMMAND
+            i += 2
         elif name in PREFIXES:
             i += 1
             while i < len(words) and words[i].startswith("-"):

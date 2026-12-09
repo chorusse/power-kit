@@ -19,6 +19,12 @@ WRITERS = {"rm", "mv", "cp", "tee", "truncate", "chmod", "chown", "ln", "install
            "unlink", "shred", "rmdir"}
 TURNS_OFF = re.compile(r"\bpower-kit\b[^\n;|&]*\b(disable|uninstall)\b")
 INTERPRETERS = re.compile(r"(python[0-9.]*|perl|ruby|node|php)$")
+_HOME = "(?:%s)" % "|".join(map(re.escape, (HOME, "~/.claude", "$HOME/.claude", "${HOME}/.claude")))
+_FILES = r"(?:settings(?:\.local)?\.json|power-kit)\b"
+# a locked path as code spells it: whole, or joined from '.claude' and 'settings.json'
+NAMED = re.compile(rf"{_HOME}/{_FILES}|{_HOME}/?['\"]|\.claude['\"]?[\s,/+)]{{1,6}}['\"]/?{_FILES}")
+WRITES = re.compile(r"write|dump|rmtree|remove|unlink|rename|replace\(|move|copy|truncate|symlink|chmod"
+                    r"|['\"][wax]b?\+?['\"]|['\"]r\+|\bsystem\b|subprocess")
 MESSAGE = ("power-kit is locked against Claude: only the user can change, disable or remove it. "
            "Ask the user to run it in their terminal.")
 
@@ -52,6 +58,11 @@ def block(command, cwd):
         if INTERPRETERS.match(name) and args and args[0] != "-m" and name_of(args[0]) != "power-kit":
             if mentions(command) and any(re.fullmatch(r"-[A-Za-z]*[cei][A-Za-z]*", a) for a in args):
                 return MESSAGE
+        # python3 - <<EOF: the code is the heredoc
+        if (INTERPRETERS.match(name) and any(op in ("<<", "<<-", "<<<") for op, _ in seg.redirects)
+                and operands(args)[:1] in ([], ["-"]) and NAMED.search(command)
+                and WRITES.search(command[command.index("<<"):])):
+            return MESSAGE
         if name.startswith("python"):
             args = args[next((i for i, a in enumerate(args) if name_of(a) == "power-kit"), len(args)):]
             name, args = (name_of(args[0]), args[1:]) if args else (name, [])

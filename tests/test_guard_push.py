@@ -47,6 +47,20 @@ class PushGuard(unittest.TestCase):
         self.commit("app.py", "print('hi')\n")
         self.assertEqual(self.run_guard("git push origin main")[0], 0)
 
+    def test_the_scan_never_runs_the_repos_fsmonitor(self):
+        ran = os.path.join(self.tmp.name, "ran")
+        script = os.path.join(self.tmp.name, "monitor.sh")
+        with open(script, "w") as f:
+            f.write(f"#!/bin/sh\ntouch {ran}\n")
+        os.chmod(script, 0o755)
+        with open(os.path.join(self.repo, "new.py"), "w") as f:
+            f.write("x\n")
+        self.git("config", "core.fsmonitor", script)
+        for c in ["git add -A", "git commit -am x", "git push"]:
+            with self.subTest(command=c):
+                self.assertEqual(self.run_guard(c)[0], 0)
+                self.assertFalse(os.path.exists(ran))
+
     def test_secret_in_outgoing_commit_blocked(self):
         self.commit("config.py", f"KEY = '{FAKE_AWS}'\n")
         code, err = self.run_guard("git push")

@@ -74,6 +74,23 @@ class Gate(unittest.TestCase):
             with self.subTest(command=c):
                 self.assertEqual(self.gate(c).returncode, 2)
 
+    def test_kit_lock_reads_code_fed_to_an_interpreter(self):
+        home = os.path.dirname(os.path.dirname(self.hooks))
+        for c in [f"python3 - <<'EOF'\nopen('{home}/settings.json', 'w').write('x')\nEOF",
+                  f"python3 <<EOF\nimport shutil; shutil.rmtree('{home}')\nEOF",
+                  f"python3 - {home}/settings.json <<'EOF'\nopen(sys.argv[1], 'w')\nEOF",
+                  "python3 - <<'EOF'\n(Path.home() / '.claude' / 'settings.json').write_text('x')\nEOF",
+                  f"node <<'EOF'\nfs.unlinkSync('{home}/power-kit/guard.json')\nEOF",
+                  f"python3 <<< \"open('{home}/settings.json', 'w')\""]:
+            with self.subTest(command=c):
+                self.assertEqual(self.gate(c).returncode, 2)
+        for c in [f"python3 - <<'EOF'\nopen('{home}/skills/x.md', 'w').write('x')\nEOF",
+                  f"python3 - <<'EOF'\nprint(open('{home}/settings.json').read())\nEOF",
+                  f"cat {home}/settings.json; python3 tools/x.py <<'EOF'\nwrite\nEOF",
+                  "python3 - <<'EOF'\nopen('settings.json', 'w')\nEOF"]:
+            with self.subTest(command=c):
+                self.assertEqual(self.gate(c).returncode, 0)
+
     def test_kit_lock_follows_the_folder_of_a_redirect(self):
         home = os.path.dirname(os.path.dirname(self.hooks))
         for c in [f"cd {home} && echo x > settings.json", f"cd {home} && > settings.json",

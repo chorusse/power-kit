@@ -37,6 +37,14 @@ HELD = [
     "npm publish >/dev/null 2>&1", "(cd /tmp); npm run ship",
     "npm publish # it's ready", "n''pm pub''lish\necho it's", "cat <<'EOF' > >(sh)\ndon't\nnpm publish\nEOF",
     "cat <<E\"O\"F\nit's\nEOF\nnpm publish", "echo ${x:- #foo}; npm publish\n# it's", "cat <<EOF\n`npm publish`\nEOF\necho it's",
+    'docker compose exec db psql -c "DROP TABLE users"', "docker exec -u postgres db psql -c 'TRUNCATE t'",
+    "docker compose -f dev.yml exec -T db psql < wipe.sql", "cat wipe.sql | docker exec -i db psql",
+    "docker exec db bash -c \"psql -c 'DROP TABLE t'\"", "kubectl exec db-0 -- psql -c 'DROP TABLE t'",
+    "docker-compose run --rm web python manage.py flush", "bundle exec rails db:drop", "bundle exec rake db:drop",
+    "uv run alembic upgrade head", "uv run python manage.py migrate", "uv run python -m twine upload dist/*",
+    "poetry run twine upload dist/*", "pnpm exec wrangler deploy", "npm exec -- wrangler deploy", "yarn wrangler deploy",
+    "pnpm prisma migrate reset", "npx -p wrangler wrangler deploy", "uvx twine upload dist/*", "uv run $TOOL publish", "bundle exec $TOOL publish",
+    "docker compose exec web bundle exec rails db:drop",
     "cat x; python3 <<EOF\nos.system('npm publish')  # it's\nEOF", "psql app <<SQL\n-- don't\nDROP TABLE t;\nSQL",
 ]
 ALLOWED = [
@@ -51,6 +59,9 @@ ALLOWED = [
     "psql -c 'UPDATE users SET a = 1 WHERE id = 2'", "aws s3 ls", "gcloud run services list",
     "rsync -av site/ backup/", "rsync -a --delete site/ backup/", "npm run release", "echo 'npm publish'", "grep -r 'DROP TABLE' docs", "make test", "npm run build",
     "vercel", "git status", "ls -la", "python3 -m pytest", "kubectl logs api", "cat wipe.sql",
+    "docker compose exec db psql -c 'SELECT 1'", "docker compose exec web bundle exec rspec", "bundle exec rails server",
+    "uv run pytest", "uv run alembic history", "poetry run python manage.py shell", "pnpm exec tsc", "yarn build",
+    "docker compose up -d", "docker run --rm -v /a:/var/lib/mysql img", "yarn add wrangler", "kubectl exec web-0 -- ls",
     "echo don't", "ls # it's fine", "npm -w pkg test", "cat > notes.md <<EOF\ndon't forget the tests\nEOF",
 ]
 

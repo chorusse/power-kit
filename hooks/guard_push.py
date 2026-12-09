@@ -25,12 +25,13 @@ from shellparse import (SECRET_FILES, SECRETS, expand_home, follow, name_of, nor
                         unknown, without_substitutions)
 
 ALLOW = "powerkit:allow-secret"
+GIT = ("git", "-c", "core.fsmonitor=false")  # a repo's config can name a program there for git to run
 # The scan reads git's own diff format, whatever the repo's attributes or the user's config would make of it.
 DIFF = ("--no-ext-diff", "--no-textconv", "--text", "--no-color", "--unified=0", "--src-prefix=a/", "--dst-prefix=b/")
 
 
 def git(cwd, *args):
-    p = subprocess.run(["git", "-C", cwd, *args], capture_output=True, encoding="utf-8",
+    p = subprocess.run([*GIT, "-C", cwd, *args], capture_output=True, encoding="utf-8",
                        errors="replace", timeout=30)
     return p.stdout if p.returncode == 0 else None
 
@@ -206,7 +207,7 @@ def check_add(where, rest):
     if paths and not paths_now:
         return found
     def dry_run(paths):
-        return subprocess.run(["git", "-C", where, "add", "--dry-run", *flags, "--", *paths], capture_output=True,
+        return subprocess.run([*GIT, "-C", where, "add", "--dry-run", *flags, "--", *paths], capture_output=True,
                               encoding="utf-8", errors="replace", timeout=30)
     p = dry_run(paths_now)
     if p.returncode and "did not match any files" in p.stderr:

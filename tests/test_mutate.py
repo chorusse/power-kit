@@ -7,6 +7,10 @@ import mutate  # noqa: E402
 
 
 class Mutate(unittest.TestCase):
+    def test_the_readme_counts_the_mutations(self):
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "README.md")) as f:
+            self.assertIn(f"{len(mutate.MUTANTS)} of {len(mutate.MUTANTS)} mutations caught", f.read())
+
     def test_a_mutant_that_does_not_compile_is_broken_not_caught(self):
         ids = mutate.test_ids()
         row = ("syntax error", "hooks/undo_after.py", "def main():", "def main(:", "test_clean_push_allowed")
